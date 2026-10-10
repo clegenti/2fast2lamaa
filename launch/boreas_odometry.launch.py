@@ -66,6 +66,7 @@ def generate_launch_description():
 
                 # In case the point cloud is not sorted by time, set this to True
                 {"unsorted_pc": False},
+                {"use_intensity": True}
 
             ],
             output='screen',

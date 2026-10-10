@@ -22,6 +22,9 @@ const double kAssociationFilterAngQuantum = 1.0;
 
 const int kMaxNbAssociationPerBin = 3;
 
+// Weight of the intensity feature residuals, relative to the other lidar residuals (use_intensity)
+const double kIntensityResidualWeight = 1.0;
+
 struct LidarOdometryParams
 {
     bool dense_pc_output = false; // If true, also output dense point cloud
@@ -54,6 +57,12 @@ struct LidarOdometryParams
     bool unsorted_pc = false; // If true, the incoming point clouds are not sorted by time
 
     bool planar_only = false; // If true, only use planar features (no edge features)
+
+    // If true, the intensity features (see extractIntensityFeatures) are extracted, used by the
+    // registration with a point-to-point residual to the closest intensity feature of the previous
+    // chunk (weighted by kIntensityResidualWeight), and published with the other features with the
+    // type kIntensityFeature
+    bool use_intensity = false;
 
     // If true, every registration publishes the data associations it is about to solve for, and
     // reports how far apart the associated points are before and after the solve. Meant for working

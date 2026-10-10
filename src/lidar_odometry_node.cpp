@@ -29,7 +29,8 @@
 // were measured.
 const char* kAssociationFrame = "association_debug";
 
-// Line colour per feature type, as set by the feature extraction: 1 planar, 2 edge, 3 rough
+// Line colour per feature type, as set by the feature extraction: 1 planar, 2 edge, 3 rough,
+// kIntensityFeature intensity
 inline std::array<float, 3> associationColor(const int type)
 {
     switch(type)
@@ -37,6 +38,7 @@ inline std::array<float, 3> associationColor(const int type)
         case 1: return {0.2f, 0.9f, 0.3f};  // planar, green
         case 2: return {0.95f, 0.25f, 0.2f};  // edge, red
         case 3: return {0.3f, 0.5f, 1.0f};  // rough, blue
+        case kIntensityFeature: return {1.0f, 0.8f, 0.1f};  // intensity, yellow
         default: return {1.0f, 1.0f, 1.0f};
     }
 }
@@ -100,6 +102,7 @@ class LidarOdometryNode : public rclcpp::Node, public LidarOdometryPublisher
             params.unsorted_pc = readFieldBool(this, "unsorted_pc", false);
 
             params.planar_only = readFieldBool(this, "planar_only", false);
+            params.use_intensity = readFieldBool(this, "use_intensity", false);
 
             params.publish_associations = readFieldBool(this, "publish_associations", false);
 

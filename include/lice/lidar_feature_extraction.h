@@ -18,6 +18,10 @@ const double kFeatureTimeThrFactor = 1.5;
 const double kFeatureTimeThrFarFactor = 100.0;
 // The points closer than that (times the minimum range) are not considered as features
 const double kFeatureMinRangeFactor = 1.1;
+// Intensity features: the jump across a point (the difference between the intensities of its two
+// neighbours) has to be at least this times the sum of the two. A contrast, independent of the
+// intensity scale of the sensor
+const double kIntensityFeatureContrast = 0.3;
 
 
 // Parameters of the lidar feature extraction. Subset of LidarOdometryParams with the same meaning
@@ -35,6 +39,69 @@ struct FeatureExtractionParams
 };
 
 
+// Intensity features of one channel (sorted by time, `ranges` its point ranges), appended to
+// `output`. The jump across point j is |i(j+1) - i(j-1)|, only defined when j-1, j and j+1 are
+// consecutive in time (as in the edge detection) and on the same surface (no range jump larger
+// than `feature_voxel_size`: a depth discontinuity is a geometric edge, and the intensity change
+// across it says nothing about the texture). A point is a feature if its jump passes
+// kIntensityFeatureContrast and is a local maximum along the channel, so that a step gives one
+// point rather than the two on each side of it.
+inline void extractIntensityFeatures(
+        const std::vector<Pointd>& channel
+        , const std::vector<double>& ranges
+        , const FeatureExtractionParams& params
+        , const int64_t time_thr
+        , const double min_range
+        , std::vector<Pointd>& output)
+{
+    const size_t n = channel.size();
+    if(n < 3)
+    {
+        return;
+    }
+    // 0 where the jump is not defined, or does not pass the thresholds
+    std::vector<double> jumps(n, 0.0);
+    for(size_t j = 1; j < n - 1; ++j)
+    {
+        if(ranges[j] < min_range || ranges[j] > params.max_feature_range)
+        {
+            continue;
+        }
+        if((channel[j].nanos() - channel[j-1].nanos() > time_thr)
+                || (channel[j+1].nanos() - channel[j].nanos() > time_thr))
+        {
+            continue;
+        }
+        if((std::abs(ranges[j] - ranges[j-1]) > params.feature_voxel_size)
+                || (std::abs(ranges[j+1] - ranges[j]) > params.feature_voxel_size))
+        {
+            continue;
+        }
+        const double jump = std::abs((double)channel[j+1].i - (double)channel[j-1].i);
+        const double sum = (double)channel[j+1].i + (double)channel[j-1].i;
+        if((sum <= 0.0) || (jump < kIntensityFeatureContrast*sum))
+        {
+            continue;
+        }
+        jumps[j] = jump;
+    }
+    for(size_t j = 1; j < n - 1; ++j)
+    {
+        // Strict on one side only, so that a plateau of two equal jumps keeps its first point
+        if((jumps[j] <= 0.0) || (jumps[j] <= jumps[j-1]) || (jumps[j] < jumps[j+1]))
+        {
+            continue;
+        }
+        if(params.intensity_threshold > 0.0 && channel[j].i < params.intensity_threshold)
+        {
+            continue; // Skip points that do not meet the intensity threshold
+        }
+        output.push_back(channel[j]);
+        output.back().type = kIntensityFeature;
+    }
+}
+
+
 // Extract the lidar features of a raw point cloud, in the lidar frame (the edge detection relies on
 // the per-channel scanline ordering and on the ranges as measured by the sensor).
 // `pc` is sorted in place by timestamp if `params.unsorted_pc` is set.
@@ -42,15 +109,22 @@ struct FeatureExtractionParams
 // initialised to -1 by the caller and kept across the calls (it is only estimated once).
 // `features` is filled with the edge (type 2) and the downsampled planar (type 1) features.
 // `sparse_features`, if not null, is filled with a coarser subset (used as ICP source/target).
+// `intensity_features`, if not null, is filled with the intensity features (type kIntensityFeature,
+// see FeatureExtractionParams). They are kept apart from `features`, which the registration uses.
 // Returns false if nothing could be extracted (empty cloud, or unusable point timestamps).
 inline bool extractLidarFeatures(
         std::vector<Pointd>& pc
         , const FeatureExtractionParams& params
         , int64_t& median_dt
         , std::vector<Pointd>& features
-        , std::vector<Pointd>* sparse_features = nullptr)
+        , std::vector<Pointd>* sparse_features = nullptr
+        , std::vector<Pointd>* intensity_features = nullptr)
 {
     features.clear();
+    if(intensity_features != nullptr)
+    {
+        intensity_features->clear();
+    }
     if(pc.size() == 0)
     {
         return false;
@@ -162,6 +236,11 @@ inline bool extractLidarFeatures(
             ranges[j] = std::sqrt(channels[i][j].x * channels[i][j].x +
                                   channels[i][j].y * channels[i][j].y +
                                   channels[i][j].z * channels[i][j].z);
+        }
+
+        if((intensity_features != nullptr) && (!params.is_2d))
+        {
+            extractIntensityFeatures(channels[i], ranges, params, time_thr, min_range, *intensity_features);
         }
 
         // Loop through the points in the channel

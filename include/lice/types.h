@@ -15,6 +15,8 @@ const std::set<int> kTypes = {1, 2, 3};
 const int kSkyPoint = 101;
 const int kNonSkyPoint = 100;
 const int kInvalidPoint = 200;
+// Type of the intensity features of the lidar odometry (1: planar, 2: edge, 3 is read as an edge)
+const int kIntensityFeature = 4;
 
 
 
@@ -168,7 +170,7 @@ struct DataAssociation
     std::vector<std::pair<int, int> > target_ids;
     int pc_id;
     int feature_id;
-    int type; // 0: planar, 1: edge, 2: rough
+    int type; // 1: planar, 2 and 3: edge, kIntensityFeature: point-to-point
 
     std::pair<Vec3, std::vector<Vec3>> getPointVectors(const std::vector<std::shared_ptr<std::vector<Pointd> > >& features) const
     {
@@ -188,6 +190,7 @@ struct DataAssociation
     }
     int nbTargets() const
     {
+        if(type == kIntensityFeature) return 1;
         if((type == 2) || (type == 3)) return 2;
         return 3;
     }
@@ -213,6 +216,11 @@ struct DataAssociation
             Eigen::Matrix<T,3,1> v3 = targets[1] - targets[0];
             Eigen::Matrix<T,3,1> n = v1.cross(v2);
             output = (n / (v3.norm())).norm();
+        }
+        // Point to point residual
+        else if(type == kIntensityFeature)
+        {
+            output = (feature - targets[0]).norm();
         }
         return output;
     }
@@ -257,6 +265,20 @@ struct DataAssociation
             temp_2[11] = nu[1]*v1[0] - nu[0]*v1[1];
 
             output = (temp_1 * n_norm - temp_2*(v3.dot(n)) ) / (n_norm*n_norm);
+        }
+        else if(type == kIntensityFeature)
+        {
+            // d||f - t|| = u^T (df - dt), u the unit vector from the target to the feature. Not
+            // defined on top of the target: left at zero there, as the other types do when degenerate
+            const Vec3 d = feature - targets[0];
+            const double d_norm = d.norm();
+            if(d_norm < 1e-9)
+            {
+                return output;
+            }
+            const Vec3 u = d / d_norm;
+            output.block<1,3>(0,0) = u.transpose();
+            output.block<1,3>(0,3) = -u.transpose();
         }
         else if(type == 2 || type == 3)
         {

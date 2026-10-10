@@ -213,6 +213,11 @@ struct MapDistFieldOptions {
 struct GravityFactorFunctor;
 
 
+// Weight of the registration residuals of the intensity features (queried in the intensity field,
+// see MapDistField::intensity_), relative to the other points
+inline constexpr double kIntensityFieldWeight = 1.0;
+
+
 // GP weight blocks belonging to cells further than this from the current pose are released. They
 // are rebuilt on demand if the trajectory comes back, so this only trades memory against
 // recomputation. Like `max_num_alpha_cells`, it only bites in a localization run, where `addPts`
@@ -258,6 +263,24 @@ class MapDistField {
         // search (neighbourhoods, nearest cells, all or edge only) go through. Positions are implied
         // by the grid, the searches work on the cell centres (getCenterPt)
         vdb::VoxelIndex<Cell> cells_;
+
+        // The intensity-feature-only distance field (null in that field itself): a map
+        // of its own, so that its cells fit their GP to the intensity features alone (a cell finds its
+        // neighbours through the map holding it). Same cell size, so the two share the grid. It is
+        // fed and queried through this map: the intensity features go to both, the free space
+        // carved here is erased from it too, and the queries of type kIntensityFeature go to it.
+        std::unique_ptr<MapDistField> intensity_;
+        // Whether `addPts` adds the intensity features to this map's cells as well. Off while loading
+        // a map file, which holds the cells of the two fields separately
+        bool intensity_in_surface_ = true;
+        // Whether the intensity field exists and holds cells: the queries of the intensity features
+        // fall back on this map's own field otherwise
+        bool hasIntensityField() const { return intensity_ && (intensity_->cells_.size() > 0); }
+        // Remove the cell of the voxel (x, y, z), if any
+        void eraseCell(const int x, const int y, const int z);
+
+        // `with_intensity_field`: whether to hold an intensity field (false for that field itself)
+        MapDistField(const MapDistFieldOptions& options, GpMapPublisher* publisher, const bool with_intensity_field);
 
         std::vector<Pointd> prev_scan_;
         Mat4 prev_pose_;
@@ -310,7 +333,7 @@ class MapDistField {
 
     public:
         GPCellHyperparameters cell_hyperparameters;
-        MapDistField(const MapDistFieldOptions& options, GpMapPublisher* publisher);
+        MapDistField(const MapDistFieldOptions& options, GpMapPublisher* publisher) : MapDistField(options, publisher, true) {}
 
         ~MapDistField();
 

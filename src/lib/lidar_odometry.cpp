@@ -295,9 +295,19 @@ void LidarOdometry::splitAndFeatureExtraction(std::shared_ptr<std::vector<Pointd
     // lice/lidar_feature_extraction.h). `median_dt_` is a member so that it is only estimated once.
     std::shared_ptr<std::vector<Pointd> > output(new std::vector<Pointd>());
     std::shared_ptr<std::vector<Pointd> > sparse_features(new std::vector<Pointd>());
-    if(!extractLidarFeatures(*pc, toFeatureExtractionParams(params_, is_2d_), median_dt_, *output, sparse_features.get()))
+    std::vector<Pointd> intensity_features;
+    if(!extractLidarFeatures(*pc, toFeatureExtractionParams(params_, is_2d_), median_dt_, *output, sparse_features.get(),
+                params_.use_intensity ? &intensity_features : nullptr))
     {
         return;
+    }
+    // The intensity features join the other features (the targets, and what is published) and,
+    // downsampled like the edges, the sparse ones (the sources)
+    if(!intensity_features.empty())
+    {
+        std::vector<Pointd> sparse_intensity = downsamplePointCloudSubset(intensity_features, params_.feature_voxel_size);
+        sparse_features->insert(sparse_features->end(), sparse_intensity.begin(), sparse_intensity.end());
+        output->insert(output->end(), intensity_features.begin(), intensity_features.end());
     }
 
 
@@ -398,6 +408,10 @@ void LidarOdometry::optimise()
     if(params_.planar_only)
     {
         types = {1};
+    }
+    if(params_.use_intensity)
+    {
+        types.insert(kIntensityFeature);
     }
     // Create the problem and optimise
     if(first_optimisation_)
@@ -879,6 +893,20 @@ std::vector<DataAssociation> LidarOdometry::getDataAssociations(
                     associations.push_back(data_association);
                 }
             }
+            else if(type == kIntensityFeature)
+            {
+                // Point to point: the closest intensity feature of the target within max_feature_dist
+                search(temp_feature, 1);
+                if(nn.empty())
+                    continue;
+
+                DataAssociation data_association;
+                data_association.pc_id = pc_id;
+                data_association.feature_id = ids[i];
+                data_association.type = type;
+                data_association.target_ids.push_back(std::make_pair(target_id, nn[0]));
+                associations.push_back(data_association);
+            }
         }
     };
 
@@ -963,14 +991,16 @@ void LidarOdometry::addLidarResiduals(ceres::Problem& problem
     for(size_t i = 0; i < data_associations.size(); ++i)
     {
         ceres::CostFunction* cost_function;
+        const double weight = (data_associations[i].type == kIntensityFeature)
+                ? lidar_weight_*kIntensityResidualWeight : lidar_weight_;
         if(lidar_residuals != nullptr)
         {
-            const size_t id = lidar_residuals->addResidual(data_associations[i], pts, sparse_pts, lidar_weight_, imu_time_offset_, state_calib_);
+            const size_t id = lidar_residuals->addResidual(data_associations[i], pts, sparse_pts, weight, imu_time_offset_, state_calib_);
             cost_function = new LidarResidualCostFunction(*lidar_residuals, id);
         }
         else
         {
-            cost_function = new LidarNoCalCostFunction(state, data_associations[i], pts, sparse_pts, lidar_weight_, imu_time_offset_, state_calib_);
+            cost_function = new LidarNoCalCostFunction(state, data_associations[i], pts, sparse_pts, weight, imu_time_offset_, state_calib_);
         }
 
         problem.AddResidualBlock(cost_function, loss_function_, state_blocks_[0].data(), state_blocks_[1].data(), state_blocks_[2].data(), state_blocks_[3].data());

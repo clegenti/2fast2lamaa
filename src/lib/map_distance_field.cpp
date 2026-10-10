@@ -520,7 +520,7 @@ double Cell::getUncertaintyProxy(){
 
 
 
-MapDistField::MapDistField(const MapDistFieldOptions& options, GpMapPublisher* publisher)
+MapDistField::MapDistField(const MapDistFieldOptions& options, GpMapPublisher* publisher, const bool with_intensity_field)
     : cell_size_(options.cell_size)
     , inv_cell_size_(1.0/options.cell_size)
     , cell_size_f_((float)options.cell_size)
@@ -537,6 +537,15 @@ MapDistField::MapDistField(const MapDistFieldOptions& options, GpMapPublisher* p
     staged_cells_.resize(std::max(1, num_threads_));
 
     calibrateUncertaintyProxy();
+
+    if(with_intensity_field)
+    {
+        // Fed by this map only: no carving of its own (this map's is mirrored onto it), and no
+        // field of its own
+        MapDistFieldOptions intensity_options = options;
+        intensity_options.free_space_carving = false;
+        intensity_.reset(new MapDistField(intensity_options, nullptr, false));
+    }
 }
 
 MapDistField::~MapDistField()
@@ -549,6 +558,10 @@ void MapDistField::clear()
     cells_.forEach([](const vdb::VoxelCoord&, CellPtr cell, bool) { delete cell; });
     cells_.clear();
     free_space_cells_.clear();
+    if(intensity_)
+    {
+        intensity_->clear();
+    }
     path_length_ = 0.0;
     scan_counter_ = -1;
     prev_scan_.clear();
@@ -675,6 +688,10 @@ Mat4 MapDistField::registerPts(const std::vector<Pointd>& pts, const Mat4& pose,
         // never calls `addPts`, so its blocks stay valid for the whole run. Nothing releases them
         // there, so the eviction below is what bounds the memory instead.
         evictFarAlphas(pose.block<3,1>(0,3));
+        if(intensity_)
+        {
+            intensity_->evictFarAlphas(pose.block<3,1>(0,3));
+        }
     }
     Vec6 pose_correction_state = Vec6::Zero();
 
@@ -686,6 +703,12 @@ Mat4 MapDistField::registerPts(const std::vector<Pointd>& pts, const Mat4& pose,
 
     int num_neighbors_save = num_neighbors_;
     num_neighbors_ = 1;
+    // The intensity features are queried in the intensity field, with the same single neighbour
+    const int intensity_num_neighbors_save = intensity_ ? intensity_->num_neighbors_ : 0;
+    if(intensity_)
+    {
+        intensity_->num_neighbors_ = 1;
+    }
 
     // Per-point Mahalanobis scaling of the distance residuals, empty when the covariances are not
     // used. It is filled here so that the very first evaluation has it, and refreshed at every
@@ -786,6 +809,18 @@ Mat4 MapDistField::registerPts(const std::vector<Pointd>& pts, const Mat4& pose,
         }
     }
 
+    // Only when they are queried in the intensity field (they fall back on this one otherwise)
+    if(hasIntensityField())
+    {
+        for(size_t i = 0; i < pts.size(); i++)
+        {
+            if(pts[i].type == kIntensityFeature)
+            {
+                weights[i] *= kIntensityFieldWeight;
+            }
+        }
+    }
+
     auto temp_pose = pose;
 
     ceres::Solver::Options options;
@@ -842,6 +877,10 @@ Mat4 MapDistField::registerPts(const std::vector<Pointd>& pts, const Mat4& pose,
     pose_correction.block<3,1>(0,3) = pos;
 
     num_neighbors_ = num_neighbors_save;
+    if(intensity_)
+    {
+        intensity_->num_neighbors_ = intensity_num_neighbors_save;
+    }
     last_time_register_ = current_time;
     if(use_scale)
     {
@@ -1128,6 +1167,12 @@ void MapDistField::addPts(const std::vector<Pointd>& pts, const Mat4& pose, cons
     // invalidates them, and a mapping run reaches it on every scan it processes, so the blocks are
     // only ever reused where this is not called at all, which is a localization run.
     cleanCells();
+    // The intensity field's blocks go stale as well: its cells may lose neighbours to the carving
+    // below even when the scan brings no intensity feature
+    if(intensity_)
+    {
+        intensity_->cleanCells();
+    }
 
     if (pts.size() == 0)
     {
@@ -1163,6 +1208,10 @@ void MapDistField::addPts(const std::vector<Pointd>& pts, const Mat4& pose, cons
     prev_pose_ = pose;
 
 
+    // The intensity features kept by the checks below, in the frame of the scan, for the intensity
+    // field (which applies the pose itself)
+    std::vector<Pointd> intensity_pts;
+
     // Project the points to the map frame
     double min_point_time = std::numeric_limits<double>::max();
     for (size_t i = 0; i < pts_to_add.size(); i++)
@@ -1193,6 +1242,15 @@ void MapDistField::addPts(const std::vector<Pointd>& pts, const Mat4& pose, cons
             continue;
         }
 
+        if(intensity_ && (pts_to_add[i].type == kIntensityFeature))
+        {
+            intensity_pts.push_back(pts_to_add[i]);
+            if(!intensity_in_surface_)
+            {
+                continue;
+            }
+        }
+
         const int x = std::get<0>(index), y = std::get<1>(index), z = std::get<2>(index);
         CellPtr cell_ptr = cells_.find(x, y, z);
         if(cell_ptr == nullptr)
@@ -1215,6 +1273,21 @@ void MapDistField::addPts(const std::vector<Pointd>& pts, const Mat4& pose, cons
         {
             cells_.setEdge(x, y, z);
         }
+    }
+
+    // addPts dereferences its first point before checking the size, so an empty set is not given
+    if(!intensity_pts.empty())
+    {
+        intensity_->addPts(intensity_pts, pose);
+    }
+}
+
+
+void MapDistField::eraseCell(const int x, const int y, const int z)
+{
+    if(cells_.find(x, y, z) != nullptr)
+    {
+        delete cells_.erase(x, y, z);
     }
 }
 
@@ -1295,6 +1368,13 @@ std::vector<Pointd> MapDistField::freeSpaceCarving(const std::vector<Pointd>& pt
         CellPtr neighbor_cell = cells_.erase(victim.x, victim.y, victim.z);
         free_space_cells_.insert(GridIndex(victim.x, victim.y, victim.z));
         delete neighbor_cell;
+        // The same voxels freed in the intensity field: the one in free space, and the cell that
+        // stood for it here
+        if(intensity_)
+        {
+            intensity_->eraseCell(std::get<0>(map_index), std::get<1>(map_index), std::get<2>(map_index));
+            intensity_->eraseCell(victim.x, victim.y, victim.z);
+        }
     }
     return pts_to_add;
 }
@@ -1368,6 +1448,10 @@ std::pair<std::vector<Pointd>, std::vector<Vec3> > MapDistField::getPtsAndNormal
 
 double MapDistField::queryDistField(const Vec3& pt, const bool field, const int type)
 {
+    if((type == kIntensityFeature) && hasIntensityField())
+    {
+        return intensity_->queryDistField(pt, field);
+    }
     double dist = std::numeric_limits<double>::max();
     const bool use_edge = opt_.edge_field && (type == 2) && cells_.numEdges() > 0;
     if(cells_.size() == 0)
@@ -1463,6 +1547,10 @@ CellPtr MapDistField::cellContaining(const Vec3& pt, const bool edge)
 
 std::pair<double, Vec3> MapDistField::queryDistFieldAndGrad(const Vec3& pt, const bool field, const int type)
 {
+    if((type == kIntensityFeature) && hasIntensityField())
+    {
+        return intensity_->queryDistFieldAndGrad(pt, field);
+    }
     double dist = std::numeric_limits<double>::max();
     Vec3 grad = Vec3::Zero();
     CellPtr best_cell = nullptr;
@@ -1627,6 +1715,16 @@ void MapDistField::writeMap(const std::string& filename)
     std::vector<Pointd> pts;
     std::vector<Vec3> normals;
     pts = getPts();
+    // The cells of the intensity field, after this map's, told apart by their type (see loadMap)
+    if(intensity_)
+    {
+        std::vector<Pointd> intensity_pts = intensity_->getPts();
+        for(auto& pt : intensity_pts)
+        {
+            pt.type = kIntensityFeature;
+        }
+        pts.insert(pts.end(), intensity_pts.begin(), intensity_pts.end());
+    }
 
     //// Convert the points to Eigen format
     // Variables for the full map
@@ -1766,6 +1864,9 @@ void MapDistField::loadMap(const std::string& filename)
     // of identity it would carve the points of the previous chunks straight back out of the map.
     const bool free_space_carving_backup = opt_.free_space_carving;
     opt_.free_space_carving = false;
+    // The cells of the intensity field are written apart from this map's (see writeMap): they go
+    // to the intensity field only
+    intensity_in_surface_ = false;
 
     std::vector<Pointd> pts_to_add;
     pts_to_add.reserve(std::min(pts.size(), kMaxPointsPerLoadChunk));
@@ -1807,6 +1908,7 @@ void MapDistField::loadMap(const std::string& filename)
     }
 
     opt_.free_space_carving = free_space_carving_backup;
+    intensity_in_surface_ = true;
 
     if(nb_pts_added != pts.size())
     {
