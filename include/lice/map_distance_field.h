@@ -216,6 +216,26 @@ struct GravityFactorFunctor;
 // Weight of the registration residuals of the intensity features (queried in the intensity field,
 // see MapDistField::intensity_), relative to the other points
 inline constexpr double kIntensityFieldWeight = 1.0;
+// A cell of the intensity field is only created by an intensity feature observed in this many scans in a
+// row (consecutive scans added to the map): a feature continues the run of the previous scan's features
+// within kIntensityRunRadius of it (in the map frame). The cells that exist take every new feature, so
+// single-scan clutter does not make it into the field
+inline constexpr int kIntensityMinConsecutiveScans = 3;
+inline constexpr double kIntensityRunRadius = 0.10;
+
+// Weighting of the registration along the weakly observable translation directions of the scan (the
+// kObservabilityInfo points of the lidar odometry, see MapDistField::setScanObservability). A direction
+// is weak by 1 - eigenvalue/kWeakDirectionEigenvalue (clamped to [0, 1]; the eigenvalues are shares of
+// the scan's geometric information, 1/3 each when isotropic; below about 0.02-0.03 the odometry drifts
+// along them). With `align` the sum over the weak directions of weakness * (n . direction)^2, n the
+// direction of a point's residual (the gradient of the field it is queried in, at the prior pose): the
+// geometric residuals are weighted by 1 - (1 - kWeakGeometricMinWeight)*align, those of the intensity
+// features (when queried in the intensity field) by 1 + kWeakIntensityGain*align
+// Off: it did not improve the registration (the directions are still received and logged)
+inline constexpr bool kWeakDirectionWeighting = false;
+inline constexpr double kWeakDirectionEigenvalue = 0.03;
+inline constexpr double kWeakGeometricMinWeight = 0.2;
+inline constexpr double kWeakIntensityGain = 4.0;
 
 
 // GP weight blocks belonging to cells further than this from the current pose are released. They
@@ -270,6 +290,17 @@ class MapDistField {
         // fed and queried through this map: the intensity features go to both, the free space
         // carved here is erased from it too, and the queries of type kIntensityFeature go to it.
         std::unique_ptr<MapDistField> intensity_;
+        // The intensity features of the last scan added (map frame) and their runs of consecutive scans
+        // (see kIntensityMinConsecutiveScans)
+        std::vector<Vec3> prev_intensity_pts_;
+        std::vector<int> prev_intensity_runs_;
+        // The intensity features of a scan that continue a long enough run or fall in an existing cell of
+        // the intensity field; keeps this scan's runs for the next
+        std::vector<Pointd> persistentIntensityPts(const std::vector<Pointd>& pts, const Mat4& pose);
+        // The weak translation directions of the scan being registered and their weakness in ]0, 1]
+        // (see kWeakDirectionEigenvalue)
+        std::vector<Vec3> weak_directions_;
+        std::vector<double> weak_weights_;
         // Whether `addPts` adds the intensity features to this map's cells as well. Off while loading
         // a map file, which holds the cells of the two fields separately
         bool intensity_in_surface_ = true;
@@ -352,8 +383,16 @@ class MapDistField {
         // not finite when it cannot be computed
         Mat4 registerPts(const std::vector<Pointd>& pts, const Mat4& prior, const int64_t current_time, const bool approximate=false, const double loss_scale=0.5, const int max_iterations=12, GravityFactorFunctor* gravity_factor = nullptr, const std::vector<Mat3>& pts_cov = std::vector<Mat3>(), const bool disable_odom_prior = false, Mat6* correction_cov = nullptr);
 
+        // The translation observability of the scan registered next (directions in the frame of its points,
+        // eigenvalues as the lidar odometry sends them, see kObservabilityInfo); empty: no weighting.
+        // Kept until the next call, so that every registration of the same scan uses it
+        void setScanObservability(const std::vector<Vec3>& directions, const std::vector<double>& eigenvalues);
+
         void addPts(const std::vector<Pointd>& pts, const Mat4& pose, const std::vector<double>& count=std::vector<double>());
         std::vector<Pointd> getPts();
+        // The feature points of the map, for display: the cells of the intensity field (type
+        // kIntensityFeature) and the edge cells of this one (type 2)
+        std::vector<Pointd> getFeaturePts();
         std::pair<std::vector<Pointd>, std::vector<Vec3> > getPtsAndNormals(bool clean_behind=false);
         std::vector<double> queryDistField(const std::vector<Vec3>& query_pts, const bool field=true);
         std::pair<double, Vec3> queryDistFieldAndGrad(const Vec3& query_pts, const bool field=true, const int type=0);

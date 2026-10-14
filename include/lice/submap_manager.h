@@ -45,6 +45,14 @@ class SubmapManager
         void writeScan(const std::vector<Pointd>& pts, const int64_t time);
 
         // Scale of the scans as last estimated by the registration, 1.0 when the estimation is off
+        // The translation observability of the scan registered next (see MapDistField::setScanObservability),
+        // given to whichever submap registers it
+        void setScanObservability(const std::vector<Vec3>& directions, const std::vector<double>& eigenvalues)
+        {
+            scan_obs_directions_ = directions;
+            scan_obs_eigenvalues_ = eigenvalues;
+        }
+
         double getScale() const { return (current_map_ != nullptr) ? current_map_->getScale() : 1.0; }
 
         // Set the weights of the odometry prior for the registrations to come. They are kept in the
@@ -75,6 +83,7 @@ class SubmapManager
 
         // Get the current map points
         std::vector<Pointd> getPts();
+        std::vector<Pointd> getFeaturePts();
 
 
         // Query the distance field at the given points
@@ -111,6 +120,8 @@ class SubmapManager
         double node_search_dist_ = 20.0;
 
         std::shared_ptr<MapDistField> current_map_ = nullptr;
+        std::vector<Vec3> scan_obs_directions_;
+        std::vector<double> scan_obs_eigenvalues_;
         std::vector<std::pair<int64_t, Mat4>> current_map_poses_;
         std::shared_ptr<MapDistField> next_map_ = nullptr;
         std::vector<std::pair<int64_t, Mat4>> next_map_poses_;

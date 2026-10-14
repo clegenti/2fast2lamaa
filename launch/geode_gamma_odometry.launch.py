@@ -1,6 +1,6 @@
-# GEODE dataset, device gamma: Livox AVIA and Xsens MTi-30 (the bags converted by
-# scripts/geode_to_ros2bags.py, which turns the Livox messages into PointCloud2). Calibration and IMU
-# noise from the dataset's gamma_config.yaml.
+# GEODE dataset, device gamma: Livox AVIA and its internal IMU (the bags converted by
+# scripts/geode_to_ros2bags_lidar_imu.py, which turns the Livox messages into PointCloud2). The IMU noise is
+# the Xsens MTi-30 one of the dataset's gamma_config.yaml (none is given for the Livox IMU).
 # Launch arguments: map_path, use_imu_estimator, use_priors, rviz, intensity, voxel_size.
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument
@@ -19,12 +19,12 @@ voxel_size = float(0.2)
 
 key_framing = False
 
-imu_topic = '/imu/data'
+imu_topic = '/livox/imu'
 lidar_topic = '/livox/points'
 
-# T_IMU_LiDAR of gamma_config.yaml: p_imu = R p_lidar + t, R as a rotation vector
-calib_p = [0.049258, -0.012500, 0.026946]
-calib_r = [-0.025433, 0.002096, -0.027496]
+# T_IMU_LiDAR of the Livox AVIA (its internal IMU): p_imu = R p_lidar + t, R as a rotation vector
+calib_p = [0.04165, 0.02326, -0.0284]
+calib_r = [0.0, 0.0, 0.0]
 # Xsens noise of gamma_config.yaml
 acc_std = 5.5741025513357766e-03
 gyr_std = 5.1441059541810427e-03
@@ -78,6 +78,8 @@ def generate_launch_description():
                 {"use_priors": LaunchConfiguration('use_priors')},
 
                 {"use_intensity": LaunchConfiguration('intensity')},
+                # Weak geometry of each scan (lice/scan_observability.h), next to the map
+                {"scan_observability_log_path": PathJoinSubstitution([LaunchConfiguration('map_path'), 'scan_observability.csv'])},
             ],
             output='screen',
         ),
@@ -101,6 +103,7 @@ def generate_launch_description():
                 {"free_space_carving_radius": float(-50)},
                 {"map_path": LaunchConfiguration('map_path')},
                 {"submap_length": -200.0},
+                {"register": True},
 
                 {"acc_in_m_per_s2": True},
                 {"invert_imu": False},

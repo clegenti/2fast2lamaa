@@ -17,6 +17,12 @@ const int kNonSkyPoint = 100;
 const int kInvalidPoint = 200;
 // Type of the intensity features of the lidar odometry (1: planar, 2: edge, 3 is read as an edge)
 const int kIntensityFeature = 4;
+// Not a measurement: a direction of the translation observability of the scan, appended by the lidar
+// odometry to the undistorted scan it publishes (one point per eigenvector of the translation block of
+// lice/scan_observability.h): xyz the unit direction in the frame of the scan, intensity its eigenvalue
+// (the share of the scan's geometric information along it, 1/3 when isotropic), channel its rank (0: the
+// weakest). gp_map takes them out of the scan before anything else and weights its registration with them
+const int kObservabilityInfo = 10;
 
 
 

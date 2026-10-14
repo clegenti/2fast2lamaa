@@ -339,6 +339,7 @@ class GpMapNode: public rclcpp::Node, public GpMapPublisher
                 sub_ = this->create_subscription<sensor_msgs::msg::PointCloud2>("/points_input", 1, std::bind(&GpMapNode::pcCallback, this, std::placeholders::_1));
             }
             map_pub_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("/map", 10);
+            map_features_pub_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("/map_features", 10);
             odom_map_correction_pub_ = this->create_publisher<geometry_msgs::msg::TransformStamped>("/odom_map_correction", 10);
             pose_pub_ = this->create_publisher<geometry_msgs::msg::TransformStamped>("/scan_to_map_pose", 10);
             map_publish_thread_ = std::make_unique<std::thread>(&GpMapNode::mapPublishThread, this);
@@ -514,6 +515,8 @@ class GpMapNode: public rclcpp::Node, public GpMapPublisher
         rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr sub_;
         // Global map publisher
         rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr map_pub_;
+        // The feature points of the map (intensity field cells and edge cells), published with the map
+        rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr map_features_pub_;
         rclcpp::Publisher<geometry_msgs::msg::TransformStamped>::SharedPtr odom_map_correction_pub_;
         rclcpp::Publisher<geometry_msgs::msg::TransformStamped>::SharedPtr pose_pub_;
         // Service to query the distance field
@@ -774,6 +777,9 @@ class GpMapNode: public rclcpp::Node, public GpMapPublisher
                 {
                     RCLCPP_WARN_ONCE(this->get_logger(), "use_point_covariances is set but the incoming clouds carry no cov_xx..cov_zz fields: registering without them");
                 }
+                // The weak directions the odometry sends with the scan (kObservabilityInfo points): out of
+                // the scan before anything else, into the registration's weighting
+                takeScanObservability(pts, covs);
                 int original_pts_size = pts.size();
                 filterScan(pts, covs);
 
@@ -1068,6 +1074,47 @@ class GpMapNode: public rclcpp::Node, public GpMapPublisher
             return {pts, is_2d};
         }
 
+        // Removes the kObservabilityInfo points from the scan (and their covariances) and gives the map the
+        // translation directions they carry; none in the scan: no weighting for this one
+        void takeScanObservability(std::vector<Pointd>& pts, std::vector<Mat3>& covs)
+        {
+            std::vector<Vec3> directions;
+            std::vector<double> eigenvalues;
+            const bool with_covs = !covs.empty() && (covs.size() == pts.size());
+            size_t kept = 0;
+            for(size_t i = 0; i < pts.size(); ++i)
+            {
+                if(pts[i].type == kObservabilityInfo)
+                {
+                    directions.push_back(pts[i].vec3());
+                    eigenvalues.push_back(pts[i].i);
+                    continue;
+                }
+                if(kept != i)
+                {
+                    pts[kept] = pts[i];
+                    if(with_covs)
+                    {
+                        covs[kept] = covs[i];
+                    }
+                }
+                ++kept;
+            }
+            pts.resize(kept);
+            if(with_covs)
+            {
+                covs.resize(kept);
+            }
+            map_mutex_.lock();
+            map_->setScanObservability(directions, eigenvalues);
+            map_mutex_.unlock();
+            if(!eigenvalues.empty())
+            {
+                RCLCPP_INFO(this->get_logger(), "Scan observability: translation eigenvalues %.4f %.4f %.4f",
+                        eigenvalues[0], eigenvalues.size() > 1 ? eigenvalues[1] : 0.0, eigenvalues.size() > 2 ? eigenvalues[2] : 0.0);
+            }
+        }
+
         // Density filter of the incoming scan, carrying the per-point covariances when they are in use
         void filterScan(std::vector<Pointd>& pts, std::vector<Mat3>& covs)
         {
@@ -1180,6 +1227,13 @@ class GpMapNode: public rclcpp::Node, public GpMapPublisher
                         map_mutex_.unlock();
                         sensor_msgs::msg::PointCloud2 map_msg = ptsVecToPointCloud2MsgInternal(pts, "map", this->now());
                         map_pub_->publish(map_msg);
+                    }
+                    if(map_features_pub_->get_subscription_count() > 0)
+                    {
+                        map_mutex_.lock();
+                        std::vector<Pointd> feature_pts = map_->getFeaturePts();
+                        map_mutex_.unlock();
+                        map_features_pub_->publish(ptsVecToPointCloud2MsgInternal(feature_pts, "map", this->now()));
                     }
                 }
 

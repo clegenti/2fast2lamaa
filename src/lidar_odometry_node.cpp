@@ -105,6 +105,7 @@ class LidarOdometryNode : public rclcpp::Node, public LidarOdometryPublisher
             params.use_intensity = readFieldBool(this, "use_intensity", false);
 
             params.publish_associations = readFieldBool(this, "publish_associations", false);
+            params.scan_observability_log_path = readFieldString(this, "scan_observability_log_path", "");
 
             pc_scale_ = readFieldDouble(this, "point_cloud_scale", 1.0);
 

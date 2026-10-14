@@ -255,6 +255,7 @@ Mat4 SubmapManager::registerPts(const std::vector<Pointd>& pts, const Mat4& prio
         throw std::runtime_error("No current map available for registration");
     }
 
+    current_map_->setScanObservability(scan_obs_directions_, scan_obs_eigenvalues_);
     Mat6 cov;
     Mat4 updated_pose = current_map_->registerPts(pts, prior, current_time, approximate, loss_scale, max_iterations, gravity_factor, pts_cov, disable_odom_prior, registration_cov_ ? &cov : nullptr);
     if(registration_cov_)
@@ -655,6 +656,17 @@ std::vector<Pointd> SubmapManager::getPts()
         throw std::runtime_error("No current map available");
     }
     return current_map_->getPts();
+}
+
+
+// The feature points of the current map (see MapDistField::getFeaturePts)
+std::vector<Pointd> SubmapManager::getFeaturePts()
+{
+    if(current_map_ == nullptr)
+    {
+        throw std::runtime_error("No current map available");
+    }
+    return current_map_->getFeaturePts();
 }
 
 

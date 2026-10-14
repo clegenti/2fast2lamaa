@@ -4,6 +4,7 @@
 #include <condition_variable>
 #include <mutex>
 #include <thread>
+#include <fstream>
 #include "preint/preint.h"
 #include "lice/utils.h"
 #include "lice/cost_functions.h"
@@ -24,6 +25,26 @@ const int kMaxNbAssociationPerBin = 3;
 
 // Weight of the intensity feature residuals, relative to the other lidar residuals (use_intensity)
 const double kIntensityResidualWeight = 1.0;
+// Share of the intensity associations kept, the best ones by angular distance (the angle between the
+// source feature and its target seen from the sensor at the source's time): it does not penalise the
+// far features, which a metric distance would (the same angular error is more metres there), while
+// they are the ones that constrain the rotation and, in a tunnel, the joints of the lining seen across
+// its axis. At a half, about a quarter of the pairs kept are loose (more than 10 cm from the right
+// target with good poses), which the robust loss takes; a quarter was worse on the ENWIDE Ouster.
+// Only with kIntensityAdaptiveDetection
+const double kIntensityAssociationKeep = 0.5;
+// At most this many intensity features of a scan are association sources (a random subset): the
+// adaptive detection keeps 1000 or more on the Livox, too many loose pairs for the point-to-point
+// residuals. Only with kIntensityAdaptiveDetection
+const size_t kIntensityMaxSources = 300;
+// The intensity associations are made again as the state moves: the final optimisation of each window
+// runs as this many solves (sharing its iterations), the intensity features projected with the current
+// state and associated again before each, the planar and edge associations kept from the first. One
+// line per solve on stdout ("INTENSITY_REASSOC ...") tells how much the associations change
+const int kIntensityReassociationSteps = 5;
+// Whether the intensity features are downsampled (feature_voxel_size, as the edges) before being
+// association sources. They are always all targets and all published
+const bool kIntensityDownsampleSources = false;
 
 struct LidarOdometryParams
 {
@@ -70,6 +91,11 @@ struct LidarOdometryParams
     // wrong. Off by default, as it projects the features one extra time and publishes two clouds and
     // a line per association at every scan.
     bool publish_associations = false;
+
+    // If not empty, the weak geometry of every scan (see lice/scan_observability.h: the scan
+    // undistorted with the initial guess of its state, divided into azimuth-elevation tiles, the
+    // spread of the tile normals) is written to this CSV file
+    std::string scan_observability_log_path = "";
 
     LidarOdometryMode mode = LidarOdometryMode::IMU;
 };
@@ -200,6 +226,8 @@ class LidarOdometry
 
         ////// Variables to perform scan splitting (from raw point cloud chunks)
         int64_t median_dt_ = -1;
+        // The intensity noise of the sensor per direction, for the intensity features (use_intensity)
+        IntensityNoiseMap intensity_noise_map_;
 
 
         // Current odometry state
@@ -251,6 +279,13 @@ class LidarOdometry
         // Initialise the state
         void initState(const ugpm::ImuData& imu_data);
 
+        // The weak geometry of the newest scan (chunk 1), undistorted with the state as predicted
+        // (before the optimisation), in the frame of the IMU at t1 (the frame of the published scan):
+        // the kObservabilityInfo points appended to the published scan for gp_map, and written to
+        // params_.scan_observability_log_path when it is set
+        std::vector<Pointd> computeScanObservability(const State& state, const int64_t t1);
+        std::ofstream scan_observability_log_;
+
 
         // Sub function of optimise() that does the heavy lifting: data association and optimisation
         std::vector<DataAssociation> createProblemAssociateAndOptimise(
@@ -260,7 +295,14 @@ class LidarOdometry
                 , const std::set<int>& types
                 , const int nb_iter=50
                 , bool vel_only = false
+                // When given: these associations (the non-intensity ones of a previous solve) are kept,
+                // and only the intensity features are associated again
+                , const std::vector<DataAssociation>* fixed_associations = nullptr
+                // >= 0: the solve's index among the re-associations of the window, for the log
+                , const int reassociation_step = -1
                 );
+        // The intensity associations of the previous solve of the window, for the log
+        std::vector<DataAssociation> previous_intensity_associations_;
 
 
         // Helper function to project points using the continuous preintegrated state
@@ -270,13 +312,18 @@ class LidarOdometry
             const State& state,
             const std::vector<Vec3>& state_blocks,
             const Vec7& state_calib,
-            const int only_chunk = -1) const;
+            const int only_chunk = -1,
+            // When given (with only_chunk), the position of the sensor for each point of that chunk
+            std::vector<Vec3>* origins = nullptr) const;
 
 
+        // `source_origins`, when given: the position of the sensor for each source (the last sparse
+        // chunk), for the angular distance of the intensity associations (kIntensityAssociationKeep)
         std::vector<DataAssociation> getDataAssociations(
                 const std::set<int>& types
                 , const std::vector<std::shared_ptr<std::vector<Pointd> > >& pts
-                , const std::vector<std::shared_ptr<std::vector<Pointd> > >& sparse_pts);
+                , const std::vector<std::shared_ptr<std::vector<Pointd> > >& sparse_pts
+                , const std::vector<Vec3>* source_origins = nullptr);
 
 
         // Add the state blocks to the problem
@@ -307,7 +354,11 @@ class LidarOdometry
         void updateCurrentPose(const int64_t t0, const int64_t t1);
 
         // Publish the odometry results and launch the point cloud correction/publishing thread
-        void publishResults(const State& state);
+        void publishResults(const State& state, const std::vector<Pointd>& observability_pts = std::vector<Pointd>());
+
+        // The intensity features of the newest chunk with an association in the last optimisation
+        // (keyed by time and channel): the only ones published with the undistorted scan
+        std::set<std::pair<int64_t, int> > associated_intensity_;
 
         // Correct the point cloud chunks and publish them
         void correctAndPublishPc(
@@ -316,7 +367,9 @@ class LidarOdometry
             const State state,
             const std::vector<Vec3> state_blocks,
             const Vec7 state_calib,
-            const bool dense = false);
+            const bool dense = false,
+            // Appended to the published scan as they are (the kObservabilityInfo points)
+            const std::vector<Pointd> extra_pts = std::vector<Pointd>());
 
 
 

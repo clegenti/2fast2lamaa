@@ -677,6 +677,23 @@ void PointCovarianceCallback::PrepareForEvaluation(bool evaluate_jacobians, bool
     map_->computePointInvStd(pts_, pts_cov_, prior_*correction, use_field_, inv_std_, scan_scale);
 }
 
+void MapDistField::setScanObservability(const std::vector<Vec3>& directions, const std::vector<double>& eigenvalues)
+{
+    weak_directions_.clear();
+    weak_weights_.clear();
+    for(size_t k = 0; (k < directions.size()) && (k < eigenvalues.size()); ++k)
+    {
+        const double weakness = std::clamp(1.0 - eigenvalues[k]/kWeakDirectionEigenvalue, 0.0, 1.0);
+        const double norm = directions[k].norm();
+        if((weakness > 0.0) && (norm > 1e-9))
+        {
+            weak_directions_.push_back(directions[k]/norm);
+            weak_weights_.push_back(weakness);
+        }
+    }
+}
+
+
 Mat4 MapDistField::registerPts(const std::vector<Pointd>& pts, const Mat4& pose, const int64_t current_time, const bool approximate, const double loss_scale, const int max_iterations, GravityFactorFunctor* gravity_factor, const std::vector<Mat3>& pts_cov, const bool disable_odom_prior, Mat6* correction_cov)
 {
     if(current_time != last_time_register_)
@@ -817,6 +834,43 @@ Mat4 MapDistField::registerPts(const std::vector<Pointd>& pts, const Mat4& pose,
             if(pts[i].type == kIntensityFeature)
             {
                 weights[i] *= kIntensityFieldWeight;
+            }
+        }
+    }
+
+    // Along the weak directions of the scan: less weight on the geometric residuals, more on the intensity
+    // ones (see kWeakDirectionEigenvalue). The direction of each residual is taken once, at the prior pose
+    if(kWeakDirectionWeighting && !weak_directions_.empty())
+    {
+        const Mat3 R_prior = pose.block<3,3>(0,0);
+        const Vec3 t_prior = pose.block<3,1>(0,3);
+        const double prior_scale = use_scale ? scale_state : 1.0;
+        const bool intensity_field = hasIntensityField();
+        #pragma omp parallel for num_threads(num_threads_)
+        for(size_t i = 0; i < pts.size(); i++)
+        {
+            const Vec3 grad = queryDistFieldAndGrad(R_prior*(prior_scale*pts[i].vec3()) + t_prior, !approximate, pts[i].type).second;
+            const double grad_norm = grad.norm();
+            if(grad_norm <= kMinGradNorm)
+            {
+                continue;
+            }
+            // In the frame of the points, the one of the directions
+            const Vec3 n = R_prior.transpose()*(grad/grad_norm);
+            double align = 0.0;
+            for(size_t k = 0; k < weak_directions_.size(); ++k)
+            {
+                const double c = n.dot(weak_directions_[k]);
+                align += weak_weights_[k]*c*c;
+            }
+            align = std::min(align, 1.0);
+            if(intensity_field && (pts[i].type == kIntensityFeature))
+            {
+                weights[i] *= 1.0 + kWeakIntensityGain*align;
+            }
+            else
+            {
+                weights[i] *= 1.0 - (1.0 - kWeakGeometricMinWeight)*align;
             }
         }
     }
@@ -1275,11 +1329,76 @@ void MapDistField::addPts(const std::vector<Pointd>& pts, const Mat4& pose, cons
         }
     }
 
+    // Only the features seen in a few scans in a row start a cell of the intensity field (not when a
+    // saved map is loaded: its points were kept already)
+    if(intensity_ && (count.size() == 0) && (kIntensityMinConsecutiveScans > 1))
+    {
+        intensity_pts = persistentIntensityPts(intensity_pts, pose);
+    }
     // addPts dereferences its first point before checking the size, so an empty set is not given
     if(!intensity_pts.empty())
     {
         intensity_->addPts(intensity_pts, pose);
     }
+}
+
+
+std::vector<Pointd> MapDistField::persistentIntensityPts(const std::vector<Pointd>& pts, const Mat4& pose)
+{
+    const Mat3 R = pose.block<3,3>(0,0);
+    const Vec3 t = pose.block<3,1>(0,3);
+    // The previous scan's features hashed in cells of the radius: the neighbours of a point are in the 27
+    // cells around its own
+    auto key = [](const Vec3& p) {
+        return GridIndex((int)std::floor(p[0]/kIntensityRunRadius), (int)std::floor(p[1]/kIntensityRunRadius), (int)std::floor(p[2]/kIntensityRunRadius));
+    };
+    ankerl::unordered_dense::map<GridIndex, std::vector<int> > grid;
+    for(size_t j = 0; j < prev_intensity_pts_.size(); ++j)
+    {
+        grid[key(prev_intensity_pts_[j])].push_back((int)j);
+    }
+    const double radius2 = kIntensityRunRadius*kIntensityRunRadius;
+    std::vector<Vec3> current_pts(pts.size());
+    std::vector<int> current_runs(pts.size(), 1);
+    std::vector<Pointd> kept;
+    kept.reserve(pts.size());
+    for(size_t i = 0; i < pts.size(); ++i)
+    {
+        current_pts[i] = R*pts[i].vec3() + t;
+        const GridIndex k = key(current_pts[i]);
+        int previous = 0;
+        for(int dx = -1; dx <= 1; ++dx)
+        {
+            for(int dy = -1; dy <= 1; ++dy)
+            {
+                for(int dz = -1; dz <= 1; ++dz)
+                {
+                    const auto it = grid.find(GridIndex(std::get<0>(k) + dx, std::get<1>(k) + dy, std::get<2>(k) + dz));
+                    if(it == grid.end())
+                    {
+                        continue;
+                    }
+                    for(const int j : it->second)
+                    {
+                        if((prev_intensity_pts_[j] - current_pts[i]).squaredNorm() <= radius2)
+                        {
+                            previous = std::max(previous, prev_intensity_runs_[j]);
+                        }
+                    }
+                }
+            }
+        }
+        current_runs[i] = previous + 1;
+        const GridIndex cell = intensity_->getGridIndex(current_pts[i]);
+        if((current_runs[i] >= kIntensityMinConsecutiveScans)
+                || (intensity_->cells_.find(std::get<0>(cell), std::get<1>(cell), std::get<2>(cell)) != nullptr))
+        {
+            kept.push_back(pts[i]);
+        }
+    }
+    prev_intensity_pts_ = std::move(current_pts);
+    prev_intensity_runs_ = std::move(current_runs);
+    return kept;
 }
 
 
@@ -1416,6 +1535,30 @@ std::vector<Pointd> MapDistField::getPts()
         pts.push_back(Pointd(pt[0], pt[1], pt[2], count, intensity));
         pts.back().type = is_edge ? 2 : 1;
     });
+    return pts;
+}
+
+std::vector<Pointd> MapDistField::getFeaturePts()
+{
+    std::vector<Pointd> pts;
+    cells_.forEach([&](const vdb::VoxelCoord&, CellPtr cell, bool is_edge) {
+        if(!is_edge)
+        {
+            return;
+        }
+        const Vec3 pt = cell->getPt();
+        pts.push_back(Pointd(pt[0], pt[1], pt[2], cell->getCount(), cell->getIntensity()));
+        pts.back().type = 2;
+    });
+    if(intensity_)
+    {
+        std::vector<Pointd> intensity_pts = intensity_->getPts();
+        for(auto& p : intensity_pts)
+        {
+            p.type = kIntensityFeature;
+        }
+        pts.insert(pts.end(), intensity_pts.begin(), intensity_pts.end());
+    }
     return pts;
 }
 

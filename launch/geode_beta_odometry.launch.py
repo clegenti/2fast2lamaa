@@ -1,5 +1,6 @@
-# GEODE dataset, device beta: Ouster OS1-64 and Xsens MTi-30 (the bags converted by
-# scripts/geode_to_ros2bags.py). Calibration and IMU noise from the dataset's beta_config.yaml.
+# GEODE dataset, device beta: Ouster OS1-64 and its internal IMU (the bags converted by
+# scripts/geode_to_ros2bags_lidar_imu.py). The IMU noise is the Xsens MTi-30 one of the dataset's
+# beta_config.yaml (none is given for the Ouster IMU).
 # Launch arguments: map_path, use_imu_estimator, use_priors, rviz, intensity, voxel_size, registration_max_range (gp_map).
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument
@@ -18,12 +19,13 @@ voxel_size = float(0.15)
 
 key_framing = False
 
-imu_topic = '/imu/data'
+imu_topic = '/ouster/imu'
 lidar_topic = '/ouster/points'
 
-# T_IMU_LiDAR of beta_config.yaml: p_imu = R p_lidar + t, R as a rotation vector
-calib_p = [-0.027172, -0.034873, 0.062643]
-calib_r = [-0.013786, -0.004638, -0.051994]
+# T_IMU_LiDAR of the Ouster (its internal IMU), from imu_to_sensor_transform of the dataset's metadata_beta.json
+# (the points are in the os_sensor frame): p_imu = R p_lidar + t, R as a rotation vector
+calib_p = [-0.006253, 0.011775, -0.007645]
+calib_r = [0.0, 0.0, 0.0]
 # Xsens noise of beta_config.yaml
 acc_std = 1.1118983704388789e-02
 gyr_std = 9.6134865171113148e-03
@@ -78,6 +80,8 @@ def generate_launch_description():
                 {"use_priors": LaunchConfiguration('use_priors')},
 
                 {"use_intensity": LaunchConfiguration('intensity')},
+                # Weak geometry of each scan (lice/scan_observability.h), next to the map
+                {"scan_observability_log_path": PathJoinSubstitution([LaunchConfiguration('map_path'), 'scan_observability.csv'])},
             ],
             output='screen',
         ),
