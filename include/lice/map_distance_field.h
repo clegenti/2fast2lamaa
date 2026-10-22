@@ -200,6 +200,9 @@ struct MapDistFieldOptions {
     // else pins the scale down, so this is what makes it a slowly drifting quantity rather than a free
     // parameter of every registration.
     double scale_prior_weight = 100.0;
+    // A point of the intensity point map is removed again unless intensity features are observed within
+    // kIntensityMinSpacing of it in this many scans in a row from its insertion (1: kept from the start)
+    int intensity_min_consecutive_scans = 2;
     // Largest number of cells allowed to hold a GP weight block at once, or -1 for no limit. Only
     // bites in a localization run: `addPts` releases every block when it runs, and a mapping run
     // reaches it on every scan it processes, so it never accumulates any. Dropping the blocks further than
@@ -213,15 +216,69 @@ struct MapDistFieldOptions {
 struct GravityFactorFunctor;
 
 
-// Weight of the registration residuals of the intensity features (queried in the intensity field,
+// Weight of the registration residuals of the intensity features (queried in the intensity point map,
 // see MapDistField::intensity_), relative to the other points
 inline constexpr double kIntensityFieldWeight = 1.0;
-// A cell of the intensity field is only created by an intensity feature observed in this many scans in a
-// row (consecutive scans added to the map): a feature continues the run of the previous scan's features
-// within kIntensityRunRadius of it (in the map frame). The cells that exist take every new feature, so
-// single-scan clutter does not make it into the field
-inline constexpr int kIntensityMinConsecutiveScans = 3;
-inline constexpr double kIntensityRunRadius = 0.10;
+// The intensity point map (IntensityPointMap): an intensity feature is stored only if no stored one is
+// within kIntensityMinSpacing of it; the residual of an intensity feature is its distance to the nearest
+// stored one, searched up to kIntensityNnMaxDist (no stored one that close: the residual is
+// kIntensityNnMaxDist, with no gradient)
+// true: the intensity features of the map are kept as points (IntensityPointMap); false: in a distance
+// field of their own (a MapDistField fed with them only), as before
+inline constexpr bool kIntensityPointMap = true;
+// With the intensity field (not kIntensityPointMap): the residual of an intensity feature weighted by the count of the
+// field's cell nearest to it (at the prior pose), min(count, kIntensityCountFull)/kIntensityCountFull: a cell built
+// from a single feature counts a fraction, one confirmed by many fully. <= 0: no weighting
+inline constexpr int kIntensityCountFull = 5;
+inline constexpr double kIntensityMinSpacing = 0.05;
+inline constexpr double kIntensityNnMaxDist = 1.0;
+// The cells of the point map's hash grid (independent of kIntensityNnMaxDist: the nearest point is searched in shells
+// of cells of growing distance, stopping once no closer point can remain)
+inline constexpr double kIntensityGridCell = 0.25;
+
+
+// The intensity features of the map as points, without a field: a hash grid of cells of kIntensityGridCell,
+// each holding its points (the nearest one searched in shells of cells around the query, see nearest()); every point within kIntensityNnMaxDist of a query is in the cells
+// around the query's. Not thread safe for writing; the queries (const) can run in parallel
+class IntensityPointMap
+{
+    public:
+        void clear();
+        size_t size() const { return size_; }
+        // Stores `p` unless a stored point is within kIntensityMinSpacing (confirmed straight away: loading
+        // a map); whether it was stored
+        bool insert(const Vec3& p);
+        // The intensity features of one scan (map frame). A feature with no stored point within
+        // kIntensityMinSpacing is stored as a new, pending point; a pending point with a feature of this scan
+        // within kIntensityMinSpacing has its run of consecutive scans extended. After the scan, the pending
+        // points without one are removed, and those whose run reached `min_consecutive_scans` are confirmed
+        void addScan(const std::vector<Vec3>& pts, const int min_consecutive_scans);
+        // The distance to the nearest stored point (pending ones included) within kIntensityNnMaxDist and
+        // its gradient (the unit vector from that point to the query); kIntensityNnMaxDist and zero when
+        // there is none
+        std::pair<double, Vec3> nearest(const Vec3& q) const;
+        // Removes the stored points inside the box [lo, hi)
+        void eraseInBox(const Vec3& lo, const Vec3& hi);
+        // The stored points; `confirmed_only`: without the pending ones
+        std::vector<Vec3> points(const bool confirmed_only = false) const;
+        size_t numPending() const;
+
+    private:
+        struct Entry
+        {
+            Vec3 p;
+            int run;              // scans in a row with a feature near it, from its insertion; -1: confirmed
+            int64_t last_scan;    // the last scan that had one
+        };
+        static GridIndex key(const Vec3& p);
+        // The stored entry within kIntensityMinSpacing of p (the first found), null if none
+        Entry* within(const Vec3& p);
+        ankerl::unordered_dense::map<GridIndex, std::vector<Entry> > cells_;
+        // The cells holding pending entries: the "newly added" buffer swept after each scan
+        ankerl::unordered_dense::set<GridIndex> pending_cells_;
+        size_t size_ = 0;
+        int64_t scan_ = 0;
+};
 
 // Weighting of the registration along the weakly observable translation directions of the scan (the
 // kObservabilityInfo points of the lidar odometry, see MapDistField::setScanObservability). A direction
@@ -284,19 +341,14 @@ class MapDistField {
         // by the grid, the searches work on the cell centres (getCenterPt)
         vdb::VoxelIndex<Cell> cells_;
 
-        // The intensity-feature-only distance field (null in that field itself): a map
-        // of its own, so that its cells fit their GP to the intensity features alone (a cell finds its
-        // neighbours through the map holding it). Same cell size, so the two share the grid. It is
-        // fed and queried through this map: the intensity features go to both, the free space
-        // carved here is erased from it too, and the queries of type kIntensityFeature go to it.
-        std::unique_ptr<MapDistField> intensity_;
-        // The intensity features of the last scan added (map frame) and their runs of consecutive scans
-        // (see kIntensityMinConsecutiveScans)
-        std::vector<Vec3> prev_intensity_pts_;
-        std::vector<int> prev_intensity_runs_;
-        // The intensity features of a scan that continue a long enough run or fall in an existing cell of
-        // the intensity field; keeps this scan's runs for the next
-        std::vector<Pointd> persistentIntensityPts(const std::vector<Pointd>& pts, const Mat4& pose);
+        // The intensity features of the map, as points (see IntensityPointMap; null without intensity). Fed
+        // and queried through this map: the intensity features go to it (and to the cells of this map
+        // too, see intensity_in_surface_), the free space carved here is erased from it too, and the
+        // queries of type kIntensityFeature go to it (nearest stored point).
+        std::unique_ptr<IntensityPointMap> intensity_;
+        // Or, without kIntensityPointMap, their own distance field (a map fed with them only, same cell
+        // size, no carving of its own: this map's is mirrored onto it)
+        std::unique_ptr<MapDistField> intensity_field_;
         // The weak translation directions of the scan being registered and their weakness in ]0, 1]
         // (see kWeakDirectionEigenvalue)
         std::vector<Vec3> weak_directions_;
@@ -304,13 +356,16 @@ class MapDistField {
         // Whether `addPts` adds the intensity features to this map's cells as well. Off while loading
         // a map file, which holds the cells of the two fields separately
         bool intensity_in_surface_ = true;
-        // Whether the intensity field exists and holds cells: the queries of the intensity features
+        // Whether the intensity point map exists and holds points: the queries of the intensity features
         // fall back on this map's own field otherwise
-        bool hasIntensityField() const { return intensity_ && (intensity_->cells_.size() > 0); }
+        bool hasIntensityField() const
+        {
+            return kIntensityPointMap ? (intensity_ && (intensity_->size() > 0)) : (intensity_field_ && (intensity_field_->cells_.size() > 0));
+        }
         // Remove the cell of the voxel (x, y, z), if any
         void eraseCell(const int x, const int y, const int z);
 
-        // `with_intensity_field`: whether to hold an intensity field (false for that field itself)
+        // `with_intensity_field`: whether to hold an intensity point map
         MapDistField(const MapDistFieldOptions& options, GpMapPublisher* publisher, const bool with_intensity_field);
 
         std::vector<Pointd> prev_scan_;
@@ -390,8 +445,8 @@ class MapDistField {
 
         void addPts(const std::vector<Pointd>& pts, const Mat4& pose, const std::vector<double>& count=std::vector<double>());
         std::vector<Pointd> getPts();
-        // The feature points of the map, for display: the cells of the intensity field (type
-        // kIntensityFeature) and the edge cells of this one (type 2)
+        // The feature points of the map, for display: the intensity features only (type
+        // kIntensityFeature), not the edge cells of this map
         std::vector<Pointd> getFeaturePts();
         std::pair<std::vector<Pointd>, std::vector<Vec3> > getPtsAndNormals(bool clean_behind=false);
         std::vector<double> queryDistField(const std::vector<Vec3>& query_pts, const bool field=true);

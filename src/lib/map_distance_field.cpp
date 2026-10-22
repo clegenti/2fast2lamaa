@@ -520,6 +520,254 @@ double Cell::getUncertaintyProxy(){
 
 
 
+GridIndex IntensityPointMap::key(const Vec3& p)
+{
+    return GridIndex((int)std::floor(p[0]/kIntensityGridCell), (int)std::floor(p[1]/kIntensityGridCell), (int)std::floor(p[2]/kIntensityGridCell));
+}
+
+void IntensityPointMap::clear()
+{
+    cells_.clear();
+    pending_cells_.clear();
+    size_ = 0;
+    scan_ = 0;
+}
+
+IntensityPointMap::Entry* IntensityPointMap::within(const Vec3& p)
+{
+    // The cells the ball of kIntensityMinSpacing around p reaches (one to eight)
+    const GridIndex lo = key(p - Vec3::Constant(kIntensityMinSpacing));
+    const GridIndex hi = key(p + Vec3::Constant(kIntensityMinSpacing));
+    const double spacing2 = kIntensityMinSpacing*kIntensityMinSpacing;
+    for(int x = std::get<0>(lo); x <= std::get<0>(hi); ++x)
+    {
+        for(int y = std::get<1>(lo); y <= std::get<1>(hi); ++y)
+        {
+            for(int z = std::get<2>(lo); z <= std::get<2>(hi); ++z)
+            {
+                const auto it = cells_.find(GridIndex(x, y, z));
+                if(it == cells_.end())
+                {
+                    continue;
+                }
+                for(Entry& e : it->second)
+                {
+                    if((e.p - p).squaredNorm() < spacing2)
+                    {
+                        return &e;
+                    }
+                }
+            }
+        }
+    }
+    return nullptr;
+}
+
+bool IntensityPointMap::insert(const Vec3& p)
+{
+    if(within(p) != nullptr)
+    {
+        return false;
+    }
+    cells_[key(p)].push_back({p, -1, scan_});
+    ++size_;
+    return true;
+}
+
+void IntensityPointMap::addScan(const std::vector<Vec3>& pts, const int min_consecutive_scans)
+{
+    ++scan_;
+    for(const Vec3& p : pts)
+    {
+        Entry* e = within(p);
+        if(e == nullptr)
+        {
+            const GridIndex k = key(p);
+            const bool confirmed = (min_consecutive_scans <= 1);
+            cells_[k].push_back({p, confirmed ? -1 : 1, scan_});
+            ++size_;
+            if(!confirmed)
+            {
+                pending_cells_.insert(k);
+            }
+        }
+        else if((e->run > 0) && (e->last_scan != scan_))
+        {
+            // Seen in the scan after its last one (pending entries not seen in a scan are removed then)
+            ++e->run;
+            e->last_scan = scan_;
+        }
+    }
+    // The buffer of pending entries: removed without a feature in this scan, confirmed once their run is long enough
+    std::vector<GridIndex> done;
+    for(const GridIndex& k : pending_cells_)
+    {
+        const auto it = cells_.find(k);
+        if(it == cells_.end())
+        {
+            done.push_back(k);
+            continue;
+        }
+        auto& v = it->second;
+        bool still_pending = false;
+        size_t kept = 0;
+        for(size_t i = 0; i < v.size(); ++i)
+        {
+            Entry& e = v[i];
+            if(e.run > 0)
+            {
+                if(e.last_scan != scan_)
+                {
+                    --size_;
+                    continue;
+                }
+                if(e.run >= min_consecutive_scans)
+                {
+                    e.run = -1;
+                }
+                else
+                {
+                    still_pending = true;
+                }
+            }
+            v[kept++] = e;
+        }
+        v.resize(kept);
+        if(v.empty())
+        {
+            cells_.erase(it);
+        }
+        if(!still_pending)
+        {
+            done.push_back(k);
+        }
+    }
+    for(const GridIndex& k : done)
+    {
+        pending_cells_.erase(k);
+    }
+}
+
+std::pair<double, Vec3> IntensityPointMap::nearest(const Vec3& q) const
+{
+    // Shells of cells at Chebyshev distance 0, 1, ... from the query's cell: after shell k, every point not yet seen is
+    // further than k cells (k*kIntensityGridCell, minus the query's offset in its cell), so the search stops once the
+    // best distance is below that, or past kIntensityNnMaxDist
+    const GridIndex k = key(q);
+    const int kx = std::get<0>(k), ky = std::get<1>(k), kz = std::get<2>(k);
+    const int max_shell = (int)std::ceil(kIntensityNnMaxDist/kIntensityGridCell) + 1;
+    double best2 = kIntensityNnMaxDist*kIntensityNnMaxDist;
+    const Vec3* best = nullptr;
+    for(int r = 0; r <= max_shell; ++r)
+    {
+        for(int dx = -r; dx <= r; ++dx)
+        {
+            for(int dy = -r; dy <= r; ++dy)
+            {
+                for(int dz = -r; dz <= r; ++dz)
+                {
+                    if((std::abs(dx) != r) && (std::abs(dy) != r) && (std::abs(dz) != r))
+                    {
+                        continue; // Inside the shell: already seen
+                    }
+                    const auto it = cells_.find(GridIndex(kx + dx, ky + dy, kz + dz));
+                    if(it == cells_.end())
+                    {
+                        continue;
+                    }
+                    for(const Entry& e : it->second)
+                    {
+                        const double d2 = (q - e.p).squaredNorm();
+                        if(d2 < best2)
+                        {
+                            best2 = d2;
+                            best = &e.p;
+                        }
+                    }
+                }
+            }
+        }
+        // The points of the next shells are at least r cells away from the query's cell, so at least
+        // r*kIntensityGridCell from the query
+        const double reach = r*kIntensityGridCell;
+        if(best2 <= reach*reach)
+        {
+            break;
+        }
+    }
+    if(best == nullptr)
+    {
+        return {kIntensityNnMaxDist, Vec3::Zero()};
+    }
+    const double d = std::sqrt(best2);
+    return {d, (d > 1e-12) ? Vec3((q - *best)/d) : Vec3::Zero()};
+}
+
+void IntensityPointMap::eraseInBox(const Vec3& lo, const Vec3& hi)
+{
+    const GridIndex k0 = key(lo);
+    const GridIndex k1 = key(hi);
+    for(int x = std::get<0>(k0); x <= std::get<0>(k1); ++x)
+    {
+        for(int y = std::get<1>(k0); y <= std::get<1>(k1); ++y)
+        {
+            for(int z = std::get<2>(k0); z <= std::get<2>(k1); ++z)
+            {
+                const auto it = cells_.find(GridIndex(x, y, z));
+                if(it == cells_.end())
+                {
+                    continue;
+                }
+                auto& v = it->second;
+                const size_t before = v.size();
+                v.erase(std::remove_if(v.begin(), v.end(), [&](const Entry& e) {
+                    return (e.p.array() >= lo.array()).all() && (e.p.array() < hi.array()).all();
+                }), v.end());
+                size_ -= before - v.size();
+                if(v.empty())
+                {
+                    cells_.erase(it);
+                }
+            }
+        }
+    }
+}
+
+std::vector<Vec3> IntensityPointMap::points(const bool confirmed_only) const
+{
+    std::vector<Vec3> out;
+    out.reserve(size_);
+    for(const auto& [k, v] : cells_)
+    {
+        for(const Entry& e : v)
+        {
+            if(!confirmed_only || (e.run < 0))
+            {
+                out.push_back(e.p);
+            }
+        }
+    }
+    return out;
+}
+
+size_t IntensityPointMap::numPending() const
+{
+    size_t n = 0;
+    for(const GridIndex& k : pending_cells_)
+    {
+        const auto it = cells_.find(k);
+        if(it != cells_.end())
+        {
+            for(const Entry& e : it->second)
+            {
+                n += (e.run > 0) ? 1 : 0;
+            }
+        }
+    }
+    return n;
+}
+
+
 MapDistField::MapDistField(const MapDistFieldOptions& options, GpMapPublisher* publisher, const bool with_intensity_field)
     : cell_size_(options.cell_size)
     , inv_cell_size_(1.0/options.cell_size)
@@ -540,11 +788,16 @@ MapDistField::MapDistField(const MapDistFieldOptions& options, GpMapPublisher* p
 
     if(with_intensity_field)
     {
-        // Fed by this map only: no carving of its own (this map's is mirrored onto it), and no
-        // field of its own
-        MapDistFieldOptions intensity_options = options;
-        intensity_options.free_space_carving = false;
-        intensity_.reset(new MapDistField(intensity_options, nullptr, false));
+        if(kIntensityPointMap)
+        {
+            intensity_.reset(new IntensityPointMap());
+        }
+        else
+        {
+            MapDistFieldOptions intensity_options = options;
+            intensity_options.free_space_carving = false;
+            intensity_field_.reset(new MapDistField(intensity_options, nullptr, false));
+        }
     }
 }
 
@@ -561,6 +814,10 @@ void MapDistField::clear()
     if(intensity_)
     {
         intensity_->clear();
+    }
+    if(intensity_field_)
+    {
+        intensity_field_->clear();
     }
     path_length_ = 0.0;
     scan_counter_ = -1;
@@ -705,9 +962,9 @@ Mat4 MapDistField::registerPts(const std::vector<Pointd>& pts, const Mat4& pose,
         // never calls `addPts`, so its blocks stay valid for the whole run. Nothing releases them
         // there, so the eviction below is what bounds the memory instead.
         evictFarAlphas(pose.block<3,1>(0,3));
-        if(intensity_)
+        if(intensity_field_)
         {
-            intensity_->evictFarAlphas(pose.block<3,1>(0,3));
+            intensity_field_->evictFarAlphas(pose.block<3,1>(0,3));
         }
     }
     Vec6 pose_correction_state = Vec6::Zero();
@@ -720,11 +977,10 @@ Mat4 MapDistField::registerPts(const std::vector<Pointd>& pts, const Mat4& pose,
 
     int num_neighbors_save = num_neighbors_;
     num_neighbors_ = 1;
-    // The intensity features are queried in the intensity field, with the same single neighbour
-    const int intensity_num_neighbors_save = intensity_ ? intensity_->num_neighbors_ : 0;
-    if(intensity_)
+    const int intensity_num_neighbors_save = intensity_field_ ? intensity_field_->num_neighbors_ : 0;
+    if(intensity_field_)
     {
-        intensity_->num_neighbors_ = 1;
+        intensity_field_->num_neighbors_ = 1;
     }
 
     // Per-point Mahalanobis scaling of the distance residuals, empty when the covariances are not
@@ -836,6 +1092,23 @@ Mat4 MapDistField::registerPts(const std::vector<Pointd>& pts, const Mat4& pose,
                 weights[i] *= kIntensityFieldWeight;
             }
         }
+        // The count of the nearest cell of the intensity field (see kIntensityCountFull)
+        if(!kIntensityPointMap && intensity_field_ && (kIntensityCountFull > 0))
+        {
+            const Mat3 R_prior = pose.block<3,3>(0,0);
+            const Vec3 t_prior = pose.block<3,1>(0,3);
+            const double prior_scale = use_scale ? scale_state : 1.0;
+            for(size_t i = 0; i < pts.size(); i++)
+            {
+                if(pts[i].type != kIntensityFeature)
+                {
+                    continue;
+                }
+                const CellPtr cell = intensity_field_->getClosestCell(R_prior*(prior_scale*pts[i].vec3()) + t_prior);
+                const int count = (cell != nullptr) ? cell->getCount() : 0;
+                weights[i] *= (double)std::min(count, kIntensityCountFull)/(double)kIntensityCountFull;
+            }
+        }
     }
 
     // Along the weak directions of the scan: less weight on the geometric residuals, more on the intensity
@@ -931,9 +1204,9 @@ Mat4 MapDistField::registerPts(const std::vector<Pointd>& pts, const Mat4& pose,
     pose_correction.block<3,1>(0,3) = pos;
 
     num_neighbors_ = num_neighbors_save;
-    if(intensity_)
+    if(intensity_field_)
     {
-        intensity_->num_neighbors_ = intensity_num_neighbors_save;
+        intensity_field_->num_neighbors_ = intensity_num_neighbors_save;
     }
     last_time_register_ = current_time;
     if(use_scale)
@@ -1221,11 +1494,9 @@ void MapDistField::addPts(const std::vector<Pointd>& pts, const Mat4& pose, cons
     // invalidates them, and a mapping run reaches it on every scan it processes, so the blocks are
     // only ever reused where this is not called at all, which is a localization run.
     cleanCells();
-    // The intensity field's blocks go stale as well: its cells may lose neighbours to the carving
-    // below even when the scan brings no intensity feature
-    if(intensity_)
+    if(intensity_field_)
     {
-        intensity_->cleanCells();
+        intensity_field_->cleanCells();
     }
 
     if (pts.size() == 0)
@@ -1296,7 +1567,7 @@ void MapDistField::addPts(const std::vector<Pointd>& pts, const Mat4& pose, cons
             continue;
         }
 
-        if(intensity_ && (pts_to_add[i].type == kIntensityFeature))
+        if((intensity_ || intensity_field_) && (pts_to_add[i].type == kIntensityFeature))
         {
             intensity_pts.push_back(pts_to_add[i]);
             if(!intensity_in_surface_)
@@ -1329,76 +1600,35 @@ void MapDistField::addPts(const std::vector<Pointd>& pts, const Mat4& pose, cons
         }
     }
 
-    // Only the features seen in a few scans in a row start a cell of the intensity field (not when a
-    // saved map is loaded: its points were kept already)
-    if(intensity_ && (count.size() == 0) && (kIntensityMinConsecutiveScans > 1))
+    // Into the intensity point map: a whole scan, through the buffer of pending points (see
+    // IntensityPointMap::addScan); straight in when loading a map file (its points were kept already)
+    if(intensity_)
     {
-        intensity_pts = persistentIntensityPts(intensity_pts, pose);
-    }
-    // addPts dereferences its first point before checking the size, so an empty set is not given
-    if(!intensity_pts.empty())
-    {
-        intensity_->addPts(intensity_pts, pose);
-    }
-}
-
-
-std::vector<Pointd> MapDistField::persistentIntensityPts(const std::vector<Pointd>& pts, const Mat4& pose)
-{
-    const Mat3 R = pose.block<3,3>(0,0);
-    const Vec3 t = pose.block<3,1>(0,3);
-    // The previous scan's features hashed in cells of the radius: the neighbours of a point are in the 27
-    // cells around its own
-    auto key = [](const Vec3& p) {
-        return GridIndex((int)std::floor(p[0]/kIntensityRunRadius), (int)std::floor(p[1]/kIntensityRunRadius), (int)std::floor(p[2]/kIntensityRunRadius));
-    };
-    ankerl::unordered_dense::map<GridIndex, std::vector<int> > grid;
-    for(size_t j = 0; j < prev_intensity_pts_.size(); ++j)
-    {
-        grid[key(prev_intensity_pts_[j])].push_back((int)j);
-    }
-    const double radius2 = kIntensityRunRadius*kIntensityRunRadius;
-    std::vector<Vec3> current_pts(pts.size());
-    std::vector<int> current_runs(pts.size(), 1);
-    std::vector<Pointd> kept;
-    kept.reserve(pts.size());
-    for(size_t i = 0; i < pts.size(); ++i)
-    {
-        current_pts[i] = R*pts[i].vec3() + t;
-        const GridIndex k = key(current_pts[i]);
-        int previous = 0;
-        for(int dx = -1; dx <= 1; ++dx)
+        const Mat3 R = pose.block<3,3>(0,0);
+        const Vec3 t = pose.block<3,1>(0,3);
+        if(!intensity_in_surface_)
         {
-            for(int dy = -1; dy <= 1; ++dy)
+            for(const auto& p : intensity_pts)
             {
-                for(int dz = -1; dz <= 1; ++dz)
-                {
-                    const auto it = grid.find(GridIndex(std::get<0>(k) + dx, std::get<1>(k) + dy, std::get<2>(k) + dz));
-                    if(it == grid.end())
-                    {
-                        continue;
-                    }
-                    for(const int j : it->second)
-                    {
-                        if((prev_intensity_pts_[j] - current_pts[i]).squaredNorm() <= radius2)
-                        {
-                            previous = std::max(previous, prev_intensity_runs_[j]);
-                        }
-                    }
-                }
+                intensity_->insert(R*p.vec3() + t);
             }
         }
-        current_runs[i] = previous + 1;
-        const GridIndex cell = intensity_->getGridIndex(current_pts[i]);
-        if((current_runs[i] >= kIntensityMinConsecutiveScans)
-                || (intensity_->cells_.find(std::get<0>(cell), std::get<1>(cell), std::get<2>(cell)) != nullptr))
+        else
         {
-            kept.push_back(pts[i]);
+            std::vector<Vec3> world;
+            world.reserve(intensity_pts.size());
+            for(const auto& p : intensity_pts)
+            {
+                world.push_back(R*p.vec3() + t);
+            }
+            intensity_->addScan(world, opt_.intensity_min_consecutive_scans);
         }
     }
-    prev_intensity_pts_ = std::move(current_pts);
-    prev_intensity_runs_ = std::move(current_runs);
-    return kept;
+    // addPts dereferences its first point before checking the size, so an empty set is not given
+    if(intensity_field_ && !intensity_pts.empty())
+    {
+        intensity_field_->addPts(intensity_pts, pose);
+    }
 }
 
 
@@ -1487,12 +1717,19 @@ std::vector<Pointd> MapDistField::freeSpaceCarving(const std::vector<Pointd>& pt
         CellPtr neighbor_cell = cells_.erase(victim.x, victim.y, victim.z);
         free_space_cells_.insert(GridIndex(victim.x, victim.y, victim.z));
         delete neighbor_cell;
-        // The same voxels freed in the intensity field: the one in free space, and the cell that
+        // The same voxels freed in the intensity point map: the one in free space, and the cell that
         // stood for it here
         if(intensity_)
         {
-            intensity_->eraseCell(std::get<0>(map_index), std::get<1>(map_index), std::get<2>(map_index));
-            intensity_->eraseCell(victim.x, victim.y, victim.z);
+            for(const Vec3 v : {Vec3(std::get<0>(map_index), std::get<1>(map_index), std::get<2>(map_index)), Vec3(victim.x, victim.y, victim.z)})
+            {
+                intensity_->eraseInBox(v*cell_size_, (v + Vec3::Ones())*cell_size_);
+            }
+        }
+        if(intensity_field_)
+        {
+            intensity_field_->eraseCell(std::get<0>(map_index), std::get<1>(map_index), std::get<2>(map_index));
+            intensity_field_->eraseCell(victim.x, victim.y, victim.z);
         }
     }
     return pts_to_add;
@@ -1541,18 +1778,17 @@ std::vector<Pointd> MapDistField::getPts()
 std::vector<Pointd> MapDistField::getFeaturePts()
 {
     std::vector<Pointd> pts;
-    cells_.forEach([&](const vdb::VoxelCoord&, CellPtr cell, bool is_edge) {
-        if(!is_edge)
-        {
-            return;
-        }
-        const Vec3 pt = cell->getPt();
-        pts.push_back(Pointd(pt[0], pt[1], pt[2], cell->getCount(), cell->getIntensity()));
-        pts.back().type = 2;
-    });
     if(intensity_)
     {
-        std::vector<Pointd> intensity_pts = intensity_->getPts();
+        for(const Vec3& p : intensity_->points())
+        {
+            pts.push_back(Pointd(p[0], p[1], p[2], int64_t(0)));
+            pts.back().type = kIntensityFeature;
+        }
+    }
+    if(intensity_field_)
+    {
+        std::vector<Pointd> intensity_pts = intensity_field_->getPts();
         for(auto& p : intensity_pts)
         {
             p.type = kIntensityFeature;
@@ -1593,7 +1829,7 @@ double MapDistField::queryDistField(const Vec3& pt, const bool field, const int 
 {
     if((type == kIntensityFeature) && hasIntensityField())
     {
-        return intensity_->queryDistField(pt, field);
+        return kIntensityPointMap ? intensity_->nearest(pt).first : intensity_field_->queryDistField(pt, field);
     }
     double dist = std::numeric_limits<double>::max();
     const bool use_edge = opt_.edge_field && (type == 2) && cells_.numEdges() > 0;
@@ -1692,7 +1928,7 @@ std::pair<double, Vec3> MapDistField::queryDistFieldAndGrad(const Vec3& pt, cons
 {
     if((type == kIntensityFeature) && hasIntensityField())
     {
-        return intensity_->queryDistFieldAndGrad(pt, field);
+        return kIntensityPointMap ? intensity_->nearest(pt) : intensity_field_->queryDistFieldAndGrad(pt, field);
     }
     double dist = std::numeric_limits<double>::max();
     Vec3 grad = Vec3::Zero();
@@ -1858,10 +2094,19 @@ void MapDistField::writeMap(const std::string& filename)
     std::vector<Pointd> pts;
     std::vector<Vec3> normals;
     pts = getPts();
-    // The cells of the intensity field, after this map's, told apart by their type (see loadMap)
+    // The points of the intensity point map (the confirmed ones), after this map's, told apart by their
+    // type (see loadMap)
     if(intensity_)
     {
-        std::vector<Pointd> intensity_pts = intensity_->getPts();
+        for(const Vec3& p : intensity_->points(true))
+        {
+            pts.push_back(Pointd(p[0], p[1], p[2], int64_t(0)));
+            pts.back().type = kIntensityFeature;
+        }
+    }
+    if(intensity_field_)
+    {
+        std::vector<Pointd> intensity_pts = intensity_field_->getPts();
         for(auto& pt : intensity_pts)
         {
             pt.type = kIntensityFeature;
@@ -2007,8 +2252,8 @@ void MapDistField::loadMap(const std::string& filename)
     // of identity it would carve the points of the previous chunks straight back out of the map.
     const bool free_space_carving_backup = opt_.free_space_carving;
     opt_.free_space_carving = false;
-    // The cells of the intensity field are written apart from this map's (see writeMap): they go
-    // to the intensity field only
+    // The points of the intensity point map are written apart from this map's cells (see writeMap):
+    // they go to the intensity point map only
     intensity_in_surface_ = false;
 
     std::vector<Pointd> pts_to_add;

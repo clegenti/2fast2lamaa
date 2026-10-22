@@ -14,6 +14,31 @@
 
 
 
+// Prior on a 3D vector: (x - target)/std
+class VectorPrior : public ceres::SizedCostFunction<3, 3>
+{
+    private:
+        Vec3 target_;
+        double inv_std_;
+
+    public:
+        VectorPrior(const Vec3& target, const double std): target_(target), inv_std_(1.0/std) {}
+
+        bool Evaluate(const double* const* parameters, double* residuals, double** jacobians) const
+        {
+            Eigen::Map<const Vec3> x(parameters[0]);
+            Eigen::Map<Vec3> res(residuals);
+            res = inv_std_*(x - target_);
+            if((jacobians != NULL) && (jacobians[0] != NULL))
+            {
+                Eigen::Map<Eigen::Matrix<double, 3, 3, Eigen::RowMajor> > jac(jacobians[0]);
+                jac = inv_std_*Mat3::Identity();
+            }
+            return true;
+        }
+};
+
+
 class ZeroPrior : public ceres::CostFunction
 {
     private:

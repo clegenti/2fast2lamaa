@@ -17,6 +17,15 @@ const int kNonSkyPoint = 100;
 const int kInvalidPoint = 200;
 // Type of the intensity features of the lidar odometry (1: planar, 2: edge, 3 is read as an edge)
 const int kIntensityFeature = 4;
+// Small geometric edges of the lidar odometry (point-to-point, as the intensity features, each category
+// only associated with its own): a point that stands out of the surface it is on, toward the lidar (a
+// protruding edge, a bump) or away from it (a recess, a pocket)
+const int kSmallEdgeToward = 5;
+const int kSmallEdgeAway = 6;
+inline bool isPointToPointType(const int type)
+{
+    return (type == kIntensityFeature) || (type == kSmallEdgeToward) || (type == kSmallEdgeAway);
+}
 // Not a measurement: a direction of the translation observability of the scan, appended by the lidar
 // odometry to the undistorted scan it publishes (one point per eigenvector of the translation block of
 // lice/scan_observability.h): xyz the unit direction in the frame of the scan, intensity its eigenvalue
@@ -176,7 +185,7 @@ struct DataAssociation
     std::vector<std::pair<int, int> > target_ids;
     int pc_id;
     int feature_id;
-    int type; // 1: planar, 2 and 3: edge, kIntensityFeature: point-to-point
+    int type; // 1: planar, 2 and 3: edge, kIntensityFeature, kSmallEdgeToward, kSmallEdgeAway: point-to-point
 
     std::pair<Vec3, std::vector<Vec3>> getPointVectors(const std::vector<std::shared_ptr<std::vector<Pointd> > >& features) const
     {
@@ -196,7 +205,7 @@ struct DataAssociation
     }
     int nbTargets() const
     {
-        if(type == kIntensityFeature) return 1;
+        if(isPointToPointType(type)) return (int)std::max<size_t>(1, target_ids.size());
         if((type == 2) || (type == 3)) return 2;
         return 3;
     }
@@ -214,8 +223,8 @@ struct DataAssociation
             n.normalize();
             output = n.dot(feature - targets[0]);
         }
-        // Point to line residual
-        else if((type == 2) || (type == 3))
+        // Point to line residual (and a point-to-point feature matched to two targets: a line)
+        else if((type == 2) || (type == 3) || (isPointToPointType(type) && (targets.size() >= 2)))
         {
             Eigen::Matrix<T,3,1> v1 = feature - targets[0];
             Eigen::Matrix<T,3,1> v2 = feature - targets[1];
@@ -224,7 +233,7 @@ struct DataAssociation
             output = (n / (v3.norm())).norm();
         }
         // Point to point residual
-        else if(type == kIntensityFeature)
+        else if(isPointToPointType(type))
         {
             output = (feature - targets[0]).norm();
         }
@@ -272,7 +281,7 @@ struct DataAssociation
 
             output = (temp_1 * n_norm - temp_2*(v3.dot(n)) ) / (n_norm*n_norm);
         }
-        else if(type == kIntensityFeature)
+        else if(isPointToPointType(type) && (targets.size() < 2))
         {
             // d||f - t|| = u^T (df - dt), u the unit vector from the target to the feature. Not
             // defined on top of the target: left at zero there, as the other types do when degenerate
@@ -286,7 +295,7 @@ struct DataAssociation
             output.block<1,3>(0,0) = u.transpose();
             output.block<1,3>(0,3) = -u.transpose();
         }
-        else if(type == 2 || type == 3)
+        else if(type == 2 || type == 3 || isPointToPointType(type))
         {
             Vec3 v1 = feature - targets[0];
             Vec3 v2 = feature - targets[1];

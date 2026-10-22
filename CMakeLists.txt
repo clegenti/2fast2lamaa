@@ -27,6 +27,7 @@ find_package(tf2 REQUIRED)
 find_package(tf2_ros REQUIRED)
 find_package(Ceres 2.2 REQUIRED)
 find_package(message_filters REQUIRED)
+find_package(rosbag2_cpp REQUIRED)
 find_package(OpenCV REQUIRED)
 
 
@@ -85,6 +86,7 @@ rosidl_get_typesupport_target(cpp_typesupport_target ${PROJECT_NAME} "rosidl_typ
 target_link_libraries(lidar_scan_odometry
   lice
   rclcpp::rclcpp
+  rosbag2_cpp::rosbag2_cpp
   ${sensor_msgs_TARGETS}
   ${geometry_msgs_TARGETS}
   ${nav_msgs_TARGETS}

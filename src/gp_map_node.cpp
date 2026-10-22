@@ -118,6 +118,7 @@ class GpMapNode: public rclcpp::Node, public GpMapPublisher
             can_trust_init_ = readFieldBool(this, "can_trust_init", false);
 
             max_nb_pts_ = readFieldInt(this, "max_num_pts_for_registration", 4000);
+            options.intensity_min_consecutive_scans = readFieldInt(this, "intensity_min_consecutive_scans", 2);
 
             options.free_space_carving = false;
             if (options.free_space_carving_radius > 0.0)
@@ -515,7 +516,7 @@ class GpMapNode: public rclcpp::Node, public GpMapPublisher
         rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr sub_;
         // Global map publisher
         rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr map_pub_;
-        // The feature points of the map (intensity field cells and edge cells), published with the map
+        // The feature points of the map (the intensity features only), published with the map
         rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr map_features_pub_;
         rclcpp::Publisher<geometry_msgs::msg::TransformStamped>::SharedPtr odom_map_correction_pub_;
         rclcpp::Publisher<geometry_msgs::msg::TransformStamped>::SharedPtr pose_pub_;
@@ -1115,8 +1116,54 @@ class GpMapNode: public rclcpp::Node, public GpMapPublisher
             }
         }
 
-        // Density filter of the incoming scan, carrying the per-point covariances when they are in use
+        // Moves the intensity features of `pts` (and their covariances, when `covs` matches) to `ipts`/`icovs`
+        static void takeIntensityFeatures(std::vector<Pointd>& pts, std::vector<Mat3>& covs, std::vector<Pointd>& ipts, std::vector<Mat3>& icovs)
+        {
+            const bool with_covs = !covs.empty() && (covs.size() == pts.size());
+            ipts.clear(); icovs.clear();
+            size_t kept = 0;
+            for(size_t i = 0; i < pts.size(); ++i)
+            {
+                if(pts[i].type == kIntensityFeature)
+                {
+                    ipts.push_back(pts[i]);
+                    if(with_covs)
+                    {
+                        icovs.push_back(covs[i]);
+                    }
+                    continue;
+                }
+                pts[kept] = pts[i];
+                if(with_covs)
+                {
+                    covs[kept] = covs[i];
+                }
+                ++kept;
+            }
+            pts.resize(kept);
+            if(with_covs)
+            {
+                covs.resize(kept);
+            }
+        }
+
+        // Density filter of the incoming scan, carrying the per-point covariances when they are in use. The
+        // intensity features are not filtered: they are point features, all of them are kept
         void filterScan(std::vector<Pointd>& pts, std::vector<Mat3>& covs)
+        {
+            std::vector<Pointd> ipts;
+            std::vector<Mat3> icovs;
+            const bool had_covs = !covs.empty() && (covs.size() == pts.size());
+            takeIntensityFeatures(pts, covs, ipts, icovs);
+            filterScanGeometric(pts, covs);
+            pts.insert(pts.end(), ipts.begin(), ipts.end());
+            if(had_covs && !covs.empty())
+            {
+                covs.insert(covs.end(), icovs.begin(), icovs.end());
+            }
+        }
+
+        void filterScanGeometric(std::vector<Pointd>& pts, std::vector<Mat3>& covs)
         {
             if(!covs.empty() && (covs.size() == pts.size()))
             {
@@ -1164,7 +1211,30 @@ class GpMapNode: public rclcpp::Node, public GpMapPublisher
         // registered as it comes: useful for an already sparse input (the landmarks of a visual
         // front-end for instance), where merging points into voxel centroids only blurs them. It is
         // passed per scan rather than read from the member, as the adaptive scene scale shrinks it.
-        std::vector<Pointd> downsampleScan(const std::vector<Pointd>& pts, const std::vector<Mat3>& covs, std::vector<Mat3>& downsampled_covs, const bool per_type, const bool quadrant_balanced, const double downsample_size)
+        // The points for the registration: the scan downsampled (and capped to max_nb_pts_), except its intensity
+        // features, which are all kept as they are (point features: a voxel average of several would be a point
+        // between them, matched to nothing) and appended after the others
+        std::vector<Pointd> downsampleScan(const std::vector<Pointd>& pts_in, const std::vector<Mat3>& covs_in, std::vector<Mat3>& downsampled_covs, const bool per_type, const bool quadrant_balanced, const double downsample_size)
+        {
+            std::vector<Pointd> pts = pts_in;
+            std::vector<Mat3> covs = covs_in;
+            std::vector<Pointd> ipts;
+            std::vector<Mat3> icovs;
+            takeIntensityFeatures(pts, covs, ipts, icovs);
+            std::vector<Pointd> out = downsampleScanGeometric(pts, covs, downsampled_covs, per_type, quadrant_balanced, downsample_size);
+            out.insert(out.end(), ipts.begin(), ipts.end());
+            if(!downsampled_covs.empty() && (icovs.size() == ipts.size()))
+            {
+                downsampled_covs.insert(downsampled_covs.end(), icovs.begin(), icovs.end());
+            }
+            else
+            {
+                downsampled_covs.clear();
+            }
+            return out;
+        }
+
+        std::vector<Pointd> downsampleScanGeometric(const std::vector<Pointd>& pts, const std::vector<Mat3>& covs, std::vector<Mat3>& downsampled_covs, const bool per_type, const bool quadrant_balanced, const double downsample_size)
         {
             downsampled_covs.clear();
             const bool with_covs = !covs.empty() && (covs.size() == pts.size());

@@ -137,9 +137,13 @@ enum PointFieldTypes
 // keeping its geometry in the map.
 const double kInvalidPointVariance = 1e6;
 
+// Which field is read as the intensity when a cloud has both "intensity" and "reflectivity"
+const bool kPreferReflectivity = false;
+
 inline std::vector<std::pair<int, int>> getPointFields(const std::vector<sensor_msgs::msg::PointField>& fields, bool need_time=false)
 {
     std::vector<std::pair<int,int> > output(PointFieldTypes::NUM_TYPES, {-1, -1});
+    bool found_reflectivity = false;
     for(size_t i = 0; i < fields.size(); ++i)
     {
         if((fields[i].name == "time")||(fields[i].name == "point_time_offset")||(fields[i].name == "ts")||(fields[i].name == "t")||(fields[i].name == "timestamp"))
@@ -150,9 +154,23 @@ inline std::vector<std::pair<int, int>> getPointFields(const std::vector<sensor_
         {
             output[PointFieldTypes::CHANNEL] = {fields[i].offset , fields[i].datatype};
         }
+        // "intensity" if the cloud has it, "reflectivity" otherwise (kPreferReflectivity: the other way round).
+        // The intensity by default: the "reflectivity" of some sensors carries no usable signal (the GEODE
+        // OS1-64's: a level per ring and noise)
+        else if(fields[i].name == "reflectivity")
+        {
+            if(kPreferReflectivity || (output[PointFieldTypes::INTENSITY].first < 0))
+            {
+                output[PointFieldTypes::INTENSITY] = {fields[i].offset , fields[i].datatype};
+            }
+            found_reflectivity = true;
+        }
         else if(fields[i].name == "intensity")
         {
-            output[PointFieldTypes::INTENSITY] = {fields[i].offset , fields[i].datatype};
+            if(!kPreferReflectivity || !found_reflectivity)
+            {
+                output[PointFieldTypes::INTENSITY] = {fields[i].offset , fields[i].datatype};
+            }
         }
         else if(fields[i].name == "type")
         {
@@ -477,6 +495,7 @@ struct PointCloud2Layout
     int off_channel = -1;
     int off_time = -1;
     int off_intensity = -1;
+    int intensity_datatype = sensor_msgs::msg::PointField::FLOAT32;
     int off_type = -1;
     int off_rgb = -1;
     int64_t time_ns = 0;            // header stamp
@@ -527,6 +546,23 @@ inline S readUnaligned(const uint8_t* p)
     S value;
     memcpy(&value, p, sizeof(S));
     return value;
+}
+
+// The intensity (or reflectivity) field as a float, whatever its type (reflectivity is often an integer)
+inline float readIntensity(const uint8_t* p, const int datatype)
+{
+    using PF = sensor_msgs::msg::PointField;
+    switch(datatype)
+    {
+        case PF::UINT8: return (float)readUnaligned<uint8_t>(p);
+        case PF::INT8: return (float)readUnaligned<int8_t>(p);
+        case PF::UINT16: return (float)readUnaligned<uint16_t>(p);
+        case PF::INT16: return (float)readUnaligned<int16_t>(p);
+        case PF::UINT32: return (float)readUnaligned<uint32_t>(p);
+        case PF::INT32: return (float)readUnaligned<int32_t>(p);
+        case PF::FLOAT64: return (float)readUnaligned<double>(p);
+        default: return readUnaligned<float>(p);
+    }
 }
 
 // The per-point loop of pointCloud2MsgToPtsVec for one type of channel field and one type of time
@@ -584,7 +620,7 @@ inline void convertPointCloud2(const PointCloud2Layout layout, const DeadChannel
         }
         if(layout.off_intensity >= 0)
         {
-            pt.i = readUnaligned<float>(p + layout.off_intensity);
+            pt.i = readIntensity(p + layout.off_intensity, layout.intensity_datatype);
         }
         if(layout.off_type >= 0)
         {
@@ -632,6 +668,7 @@ inline std::tuple<std::vector<PointTemplated<T> >, bool, bool, bool> pointCloud2
     layout.off_channel = fields[PointFieldTypes::CHANNEL].first;
     layout.off_time = fields[PointFieldTypes::TIME].first;
     layout.off_intensity = has_intensity ? fields[PointFieldTypes::INTENSITY].first : -1;
+    layout.intensity_datatype = has_intensity ? fields[PointFieldTypes::INTENSITY].second : (int)sensor_msgs::msg::PointField::FLOAT32;
     layout.off_type = has_type ? fields[PointFieldTypes::TYPE].first : -1;
     layout.off_rgb = has_color ? fields[PointFieldTypes::RGB].first : -1;
     layout.time_ns = rclcpp::Time(msg->header.stamp).nanoseconds();

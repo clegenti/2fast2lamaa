@@ -18,6 +18,10 @@
 #include "visualization_msgs/msg/marker.hpp"
 #include <message_filters/subscriber.hpp>
 #include <message_filters/time_synchronizer.hpp>
+#include <rosbag2_cpp/reader.hpp>
+#include <rclcpp/serialization.hpp>
+#include <fstream>
+#include <map>
 
 
 
@@ -39,6 +43,8 @@ inline std::array<float, 3> associationColor(const int type)
         case 2: return {0.95f, 0.25f, 0.2f};  // edge, red
         case 3: return {0.3f, 0.5f, 1.0f};  // rough, blue
         case kIntensityFeature: return {1.0f, 0.8f, 0.1f};  // intensity, yellow
+        case kSmallEdgeToward: return {0.1f, 0.9f, 0.9f};  // small edge toward the lidar, cyan
+        case kSmallEdgeAway: return {0.9f, 0.2f, 0.9f};  // small edge away from the lidar, magenta
         default: return {1.0f, 1.0f, 1.0f};
     }
 }
@@ -61,7 +67,7 @@ class LidarOdometryNode : public rclcpp::Node, public LidarOdometryPublisher
             params.max_feature_dist = readFieldDouble(this, "max_feature_dist", 1.5);
             params.max_feature_range = readFieldDouble(this, "max_feature_range", params.max_range);
             params.feature_voxel_size = readFieldDouble(this, "feature_voxel_size", 0.3);
-            params.loss_function_scale = readFieldDouble(this, "loss_function_scale", 5.0*params.feature_voxel_size/3.0);
+            params.loss_function_scale = readFieldDouble(this, "loss_function_scale", 1.0);
             params.gyr_std = readFieldDouble(this, "gyr_std", 0.005);
             params.acc_std = readFieldDouble(this, "acc_std", 0.02);
             params.lidar_std = readFieldDouble(this, "lidar_std", 0.02);
@@ -103,9 +109,13 @@ class LidarOdometryNode : public rclcpp::Node, public LidarOdometryPublisher
 
             params.planar_only = readFieldBool(this, "planar_only", false);
             params.use_intensity = readFieldBool(this, "use_intensity", false);
+            params.velocity_prior_std = readFieldDouble(this, "velocity_prior_std", -1.0);
+            params.feature_dump_path = readFieldString(this, "feature_dump_path", "");
+            params.use_small_edges = readFieldBool(this, "use_small_edges", false);
 
             params.publish_associations = readFieldBool(this, "publish_associations", false);
             params.scan_observability_log_path = readFieldString(this, "scan_observability_log_path", "");
+            params.intensity_min_consecutive_scans = readFieldInt(this, "intensity_min_consecutive_scans", 1);
 
             pc_scale_ = readFieldDouble(this, "point_cloud_scale", 1.0);
 
@@ -131,6 +141,13 @@ class LidarOdometryNode : public rclcpp::Node, public LidarOdometryPublisher
             time_field_multiplier_ = readFieldDouble(this, "point_time_multiplier", 1e-9);
             absolute_time_ = readFieldBool(this, "absolute_time", false);
 
+            // Offline: the bag read by the node itself (see runOffline), its topics named here
+            bag_path_ = readFieldString(this, "bag_path", "");
+            bag_acc_topic_ = readFieldString(this, "bag_acc_topic", "");
+            bag_gyr_topic_ = readFieldString(this, "bag_gyr_topic", "");
+            bag_lidar_topic_ = readFieldString(this, "bag_lidar_topic", "");
+            trajectory_path_ = readFieldString(this, "trajectory_path", "");
+
             lidar_odometry_ = std::make_shared<LidarOdometry>(params, this);
 
             odom_pub_ = this->create_publisher<geometry_msgs::msg::TransformStamped>("/undistortion_delta_transform", 10);
@@ -139,6 +156,9 @@ class LidarOdometryNode : public rclcpp::Node, public LidarOdometryPublisher
             odom_twist_only_pub_ = this->create_publisher<geometry_msgs::msg::TwistStamped>("/end_of_scan_odom_twist", 10);
             odom_twist_start_pub_ = this->create_publisher<geometry_msgs::msg::TwistStamped>("/start_of_scan_twist", 10);
             pc_pub_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("/lidar_scan_undistorted", 10);
+            submap_intensity_pub_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("/lidar_odometry/submap_intensity", 10);
+            submap_away_pub_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("/lidar_odometry/submap_small_edge_away", 10);
+            submap_toward_pub_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("/lidar_odometry/submap_small_edge_toward", 10);
             if(params.publish_associations)
             {
                 assoc_marker_pub_ = this->create_publisher<visualization_msgs::msg::Marker>("/lidar_odometry/associations", 10);
@@ -151,10 +171,13 @@ class LidarOdometryNode : public rclcpp::Node, public LidarOdometryPublisher
                 pc_dense_pub_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("/lidar_scan_undistorted_dense", 10);
             }
 
-            acc_sub_ = this->create_subscription<sensor_msgs::msg::Imu>("/imu/acc", 100, std::bind(&LidarOdometryNode::accCallback, this, std::placeholders::_1));
-            gyr_sub_ = this->create_subscription<sensor_msgs::msg::Imu>("/imu/gyr", 100, std::bind(&LidarOdometryNode::gyrCallback, this, std::placeholders::_1));
+            if(bag_path_.empty())
+            {
+                acc_sub_ = this->create_subscription<sensor_msgs::msg::Imu>("/imu/acc", 100, std::bind(&LidarOdometryNode::accCallback, this, std::placeholders::_1));
+                gyr_sub_ = this->create_subscription<sensor_msgs::msg::Imu>("/imu/gyr", 100, std::bind(&LidarOdometryNode::gyrCallback, this, std::placeholders::_1));
 
-            lidar_sub_ = this->create_subscription<sensor_msgs::msg::PointCloud2>("/lidar_raw_points", 100, std::bind(&LidarOdometryNode::pcCallback, this, std::placeholders::_1));
+                lidar_sub_ = this->create_subscription<sensor_msgs::msg::PointCloud2>("/lidar_raw_points", 100, std::bind(&LidarOdometryNode::pcCallback, this, std::placeholders::_1));
+            }
 
             odom_map_correction_sub_ = this->create_subscription<geometry_msgs::msg::TransformStamped>("/odom_map_correction", 10, std::bind(&LidarOdometryNode::odomMapCorrectionCallback, this, std::placeholders::_1));
 
@@ -176,13 +199,100 @@ class LidarOdometryNode : public rclcpp::Node, public LidarOdometryPublisher
                 static_br_->sendTransform(imu_to_lidar);
             }
 
-            thread_ = lidar_odometry_->runThread();
+            if(bag_path_.empty())
+            {
+                thread_ = lidar_odometry_->runThread();
+            }
+            else
+            {
+                lidar_odometry_->setSynchronousPublish(true);
+            }
         }
 
         ~LidarOdometryNode()
         {
-            lidar_odometry_->stop();
-            thread_->join();
+            if(thread_)
+            {
+                lidar_odometry_->stop();
+                thread_->join();
+            }
+        }
+
+        bool isOffline() const { return !bag_path_.empty(); }
+
+        // Offline run: the messages of the bag in the order they were recorded, each optimisation run as soon
+        // as its data is in (in this thread, before the next message is read), so that no scan is ever dropped
+        // or skipped and the result does not depend on the speed of the machine. The odometry poses are written
+        // to trajectory_path (the format of gp_map's trajectory.csv) at the end
+        void runOffline()
+        {
+            const std::string acc_topic = bag_acc_topic_;
+            const std::string gyr_topic = bag_gyr_topic_.empty() ? bag_acc_topic_ : bag_gyr_topic_;
+            if(acc_topic.empty() || bag_lidar_topic_.empty())
+            {
+                throw std::runtime_error("Offline run: bag_acc_topic (or bag_gyr_topic) and bag_lidar_topic are required with bag_path");
+            }
+            rosbag2_cpp::Reader reader;
+            reader.open(bag_path_);
+            rclcpp::Serialization<sensor_msgs::msg::Imu> imu_serialization;
+            rclcpp::Serialization<sensor_msgs::msg::PointCloud2> pc_serialization;
+            size_t nb_scans = 0;
+            StopWatch sw;
+            sw.start();
+            while(rclcpp::ok() && reader.has_next())
+            {
+                auto bag_msg = reader.read_next();
+                const std::string& topic = bag_msg->topic_name;
+                if((topic != acc_topic) && (topic != gyr_topic) && (topic != bag_lidar_topic_))
+                {
+                    continue;
+                }
+                rclcpp::SerializedMessage serialized(*bag_msg->serialized_data);
+                if(topic == bag_lidar_topic_)
+                {
+                    auto msg = std::make_shared<sensor_msgs::msg::PointCloud2>();
+                    pc_serialization.deserialize_message(&serialized, msg.get());
+                    pcCallback(msg);
+                    ++nb_scans;
+                }
+                else
+                {
+                    auto msg = std::make_shared<sensor_msgs::msg::Imu>();
+                    imu_serialization.deserialize_message(&serialized, msg.get());
+                    if(topic == acc_topic)
+                    {
+                        accCallback(msg);
+                    }
+                    if(topic == gyr_topic)
+                    {
+                        gyrCallback(msg);
+                    }
+                }
+                while(lidar_odometry_->step())
+                {
+                }
+            }
+            const double elapsed = sw.stop();
+            RCLCPP_INFO(this->get_logger(), "Offline run: %zu scans read in %.1f s", nb_scans, elapsed*1e-3);
+            writeTrajectory();
+        }
+
+        void writeTrajectory()
+        {
+            if(trajectory_path_.empty())
+            {
+                return;
+            }
+            std::ofstream file(trajectory_path_, std::ios::out | std::ios::trunc);
+            file << "timestamp, x, y, z, r0, r1, r2" << std::endl;
+            std::lock_guard<std::mutex> lock(trajectory_mutex_);
+            for(const auto& [t, pose] : trajectory_)
+            {
+                file << t << ", " << std::fixed << std::setprecision(6) << pose.first[0] << ", " << pose.first[1] << ", " << pose.first[2]
+                     << ", " << pose.second[0] << ", " << pose.second[1] << ", " << pose.second[2] << std::endl;
+                file.unsetf(std::ios::fixed);
+            }
+            RCLCPP_INFO(this->get_logger(), "Wrote %zu poses to %s", trajectory_.size(), trajectory_path_.c_str());
         }
 
 
@@ -191,6 +301,11 @@ class LidarOdometryNode : public rclcpp::Node, public LidarOdometryPublisher
         // imu -> lidar transform broadcast in the constructor)
         void publishTransform(const int64_t t, const Vec3& pos, const Vec3& rot)
         {
+            if(!trajectory_path_.empty())
+            {
+                std::lock_guard<std::mutex> lock(trajectory_mutex_);
+                trajectory_[t] = {pos, rot};
+            }
             rclcpp::Time new_time(t);
 
             // Send a TF transform
@@ -352,6 +467,41 @@ class LidarOdometryNode : public rclcpp::Node, public LidarOdometryPublisher
             mutex_pc_.unlock();
         }
 
+        // The local map of the point-to-point features, one cloud per type, at every scan
+        void publishLocalMap(const int64_t t, const std::vector<Pointd>& map_pts) override
+        {
+            rclcpp::Time new_time(t);
+            {
+                std::lock_guard<std::mutex> lock(mutex_br_);
+                geometry_msgs::msg::TransformStamped odom_to_assoc;
+                odom_to_assoc.header.stamp = new_time;
+                odom_to_assoc.header.frame_id = "odom";
+                odom_to_assoc.child_frame_id = kAssociationFrame;
+                odom_to_assoc.transform = mat4ToTransform(posRotToTransform(last_published_pos_, last_published_rot_));
+                br_->sendTransform(odom_to_assoc);
+            }
+            std::vector<Pointd> intensity, away, toward;
+            for(const auto& p : map_pts)
+            {
+                if(p.type == kIntensityFeature)
+                {
+                    intensity.push_back(p);
+                }
+                else if(p.type == kSmallEdgeAway)
+                {
+                    away.push_back(p);
+                }
+                else if(p.type == kSmallEdgeToward)
+                {
+                    toward.push_back(p);
+                }
+            }
+            std::lock_guard<std::mutex> lock(mutex_pc_);
+            submap_intensity_pub_->publish(ptsVecToPointCloud2MsgInternal(intensity, kAssociationFrame, new_time));
+            submap_away_pub_->publish(ptsVecToPointCloud2MsgInternal(away, kAssociationFrame, new_time));
+            submap_toward_pub_->publish(ptsVecToPointCloud2MsgInternal(toward, kAssociationFrame, new_time));
+        }
+
         // Draw the data associations of one registration: a line per pair, coloured by feature type,
         // plus the two projected feature clouds they were taken from. What to look for is whether the
         // lines are short and consistent (a rigid motion) or long, crossed and pointing every which
@@ -438,8 +588,17 @@ class LidarOdometryNode : public rclcpp::Node, public LidarOdometryPublisher
             }
             if(!features.empty() && assoc_target_pub_)
             {
+                // With the local map, the point-to-point targets are the map points (see publishLocalMap)
+                std::vector<Pointd> geometric;
+                for(const auto& p : *features.front())
+                {
+                    if(!kPointFeaturesLocalMap || !isPointToPointType(p.type))
+                    {
+                        geometric.push_back(p);
+                    }
+                }
                 assoc_target_pub_->publish(ptsVecToPointCloud2MsgInternal(
-                        *features.front(), kAssociationFrame, new_time));
+                        geometric, kAssociationFrame, new_time));
             }
             mutex_pc_.unlock();
         }
@@ -467,6 +626,9 @@ class LidarOdometryNode : public rclcpp::Node, public LidarOdometryPublisher
         rclcpp::Publisher<visualization_msgs::msg::Marker>::SharedPtr assoc_marker_pub_;
         rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr assoc_source_pub_;
         rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr assoc_target_pub_;
+        rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr submap_intensity_pub_;
+        rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr submap_away_pub_;
+        rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr submap_toward_pub_;
 
         LidarOdometryMode mode_ = LidarOdometryMode::IMU;
 
@@ -498,6 +660,12 @@ class LidarOdometryNode : public rclcpp::Node, public LidarOdometryPublisher
 
         std::set<int> broken_channels_;
         std::shared_ptr<std::thread> thread_;
+
+        std::string bag_path_, bag_acc_topic_, bag_gyr_topic_, bag_lidar_topic_;
+        // The pose published at each time (the last one when it is published again), written to trajectory_path_
+        std::string trajectory_path_;
+        std::mutex trajectory_mutex_;
+        std::map<int64_t, std::pair<Vec3, Vec3> > trajectory_;
 
         void odomMapCorrectionCallback(const geometry_msgs::msg::TransformStamped::SharedPtr msg)
         {
@@ -595,7 +763,14 @@ int main(int argc, char **argv)
 {
     rclcpp::init(argc, argv);
     auto node = std::make_shared<LidarOdometryNode>();
-    rclcpp::spin(node);
+    if(node->isOffline())
+    {
+        node->runOffline();
+    }
+    else
+    {
+        rclcpp::spin(node);
+    }
     rclcpp::shutdown();
     return 0;
 }

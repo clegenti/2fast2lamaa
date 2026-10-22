@@ -1,7 +1,7 @@
 # GEODE dataset, device gamma: Livox AVIA and its internal IMU (the bags converted by
 # scripts/geode_to_ros2bags_lidar_imu.py, which turns the Livox messages into PointCloud2). The IMU noise is
 # the Xsens MTi-30 one of the dataset's gamma_config.yaml (none is given for the Livox IMU).
-# Launch arguments: map_path, use_imu_estimator, use_priors, rviz, intensity, voxel_size.
+# Launch arguments: map_path, use_imu_estimator, use_priors, rviz, intensity, voxel_size, velocity_prior_std, bag_path, gp_map.
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument
 from launch.conditions import IfCondition
@@ -39,6 +39,15 @@ def generate_launch_description():
         DeclareLaunchArgument('rviz', default_value='true'),
         # Intensity features (use_intensity of the odometry; gp_map uses them whenever it gets them)
         DeclareLaunchArgument('intensity', default_value='true'),
+        # Offline: the odometry reads this bag itself (no frame dropped, as fast as it computes) and the launch
+        # stops at its end; the odometry poses go to map_path/trajectory_odom.csv
+        DeclareLaunchArgument('bag_path', default_value=''),
+        # gp_map (false: the odometry alone)
+        DeclareLaunchArgument('gp_map', default_value='true'),
+        # Binary dump of the point-to-point features and associations (scripts/feature_eval.py), '' for none
+        DeclareLaunchArgument('feature_dump_path', default_value=''),
+        # Prior on the velocity at the start of each odometry window (std in m/s, <= 0: off)
+        DeclareLaunchArgument('velocity_prior_std', default_value='0.1'),
         # Voxel size of both the odometry features and the GP map (m)
         DeclareLaunchArgument('voxel_size', default_value=str(voxel_size)),
         Node(
@@ -78,15 +87,24 @@ def generate_launch_description():
                 {"use_priors": LaunchConfiguration('use_priors')},
 
                 {"use_intensity": LaunchConfiguration('intensity')},
+                {"bag_path": LaunchConfiguration('bag_path')},
+                {"feature_dump_path": LaunchConfiguration('feature_dump_path')},
+                {"bag_acc_topic": imu_topic},
+                {"bag_lidar_topic": lidar_topic},
+                {"trajectory_path": PathJoinSubstitution([LaunchConfiguration('map_path'), 'trajectory_odom.csv'])},
+                {"velocity_prior_std": ParameterValue(LaunchConfiguration('velocity_prior_std'), value_type=float)},
+                {"use_small_edges": False},
                 # Weak geometry of each scan (lice/scan_observability.h), next to the map
                 {"scan_observability_log_path": PathJoinSubstitution([LaunchConfiguration('map_path'), 'scan_observability.csv'])},
             ],
             output='screen',
+            on_exit=Shutdown(),
         ),
         Node(
             package='ffastllamaa',
             executable='gp_map',
             name='gp_map',
+            condition=IfCondition(LaunchConfiguration('gp_map')),
             remappings=[
                 ('/points_input', '/lidar_scan_undistorted'),
                 ('/pose_input', '/undistortion_pose'),
