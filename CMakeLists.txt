@@ -81,7 +81,17 @@ add_executable(pose_graph src/pose_graph_node.cpp)
 
 add_executable(wheel_gyro_odometry src/wheel_gyro_odometry_node.cpp)
 
+# Benchmark and regression check of the lidar feature extraction (src/tools/feature_extraction_bench.cpp)
+add_executable(feature_extraction_bench src/tools/feature_extraction_bench.cpp)
+
 rosidl_get_typesupport_target(cpp_typesupport_target ${PROJECT_NAME} "rosidl_typesupport_cpp")
+
+target_link_libraries(feature_extraction_bench
+  lice
+  rclcpp::rclcpp
+  rosbag2_cpp::rosbag2_cpp
+  ${sensor_msgs_TARGETS}
+)
 
 target_link_libraries(lidar_scan_odometry
   lice
@@ -164,7 +174,7 @@ install(
 
 install(TARGETS
   lice
-  lidar_scan_odometry gp_map map_cleaner lidar_2d_conversion pose_graph wheel_gyro_odometry
+  lidar_scan_odometry gp_map map_cleaner lidar_2d_conversion pose_graph wheel_gyro_odometry feature_extraction_bench
   DESTINATION lib/${PROJECT_NAME})
 
 

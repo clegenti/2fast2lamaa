@@ -71,14 +71,13 @@ struct ScanObservability
 };
 
 
-// `raw` gives each point's azimuth and elevation (the lidar frame, as measured), `pts` its position
-// for the PCA: the same points undistorted (with the initial guess) and expressed in a frame centred
-// on the sensor (for the rotation block). The results are in the frame of `pts`.
-inline ScanObservability analyseScanObservability(const std::vector<Pointd>& raw, const std::vector<Vec3>& pts,
-        const ScanObservabilityParams& params = ScanObservabilityParams())
+// `raw_at(i)` gives the point i's position as measured (the lidar frame: its azimuth and elevation),
+// `pts` its position for the PCA (see analyseScanObservability), `n` the number of points
+template <typename RawAt>
+inline ScanObservability analyseScanObservabilityImpl(const size_t n, const RawAt& raw_at, const std::vector<Vec3>& pts,
+        const ScanObservabilityParams& params)
 {
     ScanObservability out;
-    const size_t n = std::min(raw.size(), pts.size());
     out.point_normals.assign(n, Vec3::Zero());
     if(n == 0)
     {
@@ -92,7 +91,7 @@ inline ScanObservability analyseScanObservability(const std::vector<Pointd>& raw
     double el_max = std::numeric_limits<double>::lowest();
     for(size_t i = 0; i < n; ++i)
     {
-        const Vec3 p = raw[i].vec3();
+        const Vec3 p = raw_at(i);
         const double r_xy = std::hypot(p[0], p[1]);
         if((p.norm() < params.min_range) || !pts[i].allFinite())
         {
@@ -251,4 +250,22 @@ inline ScanObservability analyseScanObservability(const std::vector<Pointd>& raw
     out.rot_eigenvalues = eig_r.eigenvalues();
     out.rot_directions = eig_r.eigenvectors();
     return out;
+}
+
+
+// `raw` gives each point's azimuth and elevation (the lidar frame, as measured), `pts` its position
+// for the PCA: the same points undistorted (with the initial guess) and expressed in a frame centred
+// on the sensor (for the rotation block). The results are in the frame of `pts`.
+inline ScanObservability analyseScanObservability(const std::vector<Pointd>& raw, const std::vector<Vec3>& pts,
+        const ScanObservabilityParams& params = ScanObservabilityParams())
+{
+    return analyseScanObservabilityImpl(std::min(raw.size(), pts.size()), [&](const size_t i) { return raw[i].vec3(); }, pts, params);
+}
+
+
+// The same with the points as measured used for both (the lidar frame)
+inline ScanObservability analyseScanObservability(const std::vector<Vec3>& pts,
+        const ScanObservabilityParams& params = ScanObservabilityParams())
+{
+    return analyseScanObservabilityImpl(pts.size(), [&](const size_t i) -> const Vec3& { return pts[i]; }, pts, params);
 }

@@ -12,6 +12,7 @@
 #include <limits>
 #include <random>
 #include <stdexcept>
+#include <functional>
 #include <vector>
 
 
@@ -128,8 +129,9 @@ const double kIntensityPlaneTol = 0.05;
 // The points seen at a grazing angle (incidence above this, from the sub-tile normal) are neither
 // features nor part of a jump: their intensity hardly repeats from one scan to the next
 const double kIntensityMaxIncidenceDeg = 75.0;
-// The odometry drops its intensity features seen above kIntensityMaxIncidenceDeg (default detection)
-const bool kIntensityGrazingFilter = true;
+// The intensity features seen above kIntensityMaxIncidenceDeg are refused: by the spike detection before
+// the selection, and by the odometry (default detection)
+const bool kIntensityGrazingFilter = false;
 // The radius within which an intensity feature of the previous scan continues a feature's run of
 // consecutive scans (see LidarOdometryParams::intensity_min_consecutive_scans)
 const double kIntensityRunRadius = 0.10;
@@ -270,6 +272,49 @@ inline std::vector<char> rosetteRejected(const std::vector<Pointd>& channel, con
 }
 
 
+// rosetteRejected(channel, non_spinning)[j], computed for the point j alone (the same tests), for the
+// detections that only need it at their few features
+inline bool rosetteRejectedAt(const std::vector<Pointd>& channel, const bool non_spinning, const size_t j)
+{
+    const size_t n = channel.size();
+    if(non_spinning)
+    {
+        const double cos_centre = std::cos(kRosetteCentreDeg*M_PI/180.0);
+        const double r = std::sqrt(channel[j].x*channel[j].x + channel[j].y*channel[j].y + channel[j].z*channel[j].z);
+        if((r > 0.0) && (channel[j].x > cos_centre*r))
+        {
+            return true;
+        }
+    }
+    const size_t h = (size_t)kRosetteTurnHalfWindow;
+    if((n < 2*h + 1) || (j < h) || (j + h >= n))
+    {
+        return false;
+    }
+    // Scan direction of the step k -> k+1 (as in rosetteRejected)
+    auto az = [&](const size_t k) { return std::atan2(channel[k].y, channel[k].x); };
+    auto el = [&](const size_t k) { return std::atan2(channel[k].z, std::sqrt(channel[k].x*channel[k].x + channel[k].y*channel[k].y)); };
+    auto step = [&](const size_t k, double& su, double& sv)
+    {
+        const double el_k = el(k), el_k1 = el(k+1);
+        double d_az = az(k+1) - az(k);
+        d_az -= 2.0*M_PI*std::round(d_az/(2.0*M_PI));
+        su = d_az*std::cos(el_k1);
+        sv = el_k1 - el_k;
+    };
+    double su_a, sv_a, su_b, sv_b;
+    step(j - h, su_a, sv_a);
+    step(j + h - 1, su_b, sv_b);
+    const double cos_turn = std::cos(kRosetteTurnDeg*M_PI/180.0);
+    const double na = std::sqrt(su_a*su_a + sv_a*sv_a), nb = std::sqrt(su_b*su_b + sv_b*sv_b);
+    if((na <= 0.0) || (nb <= 0.0))
+    {
+        return false;
+    }
+    return (su_a*su_b + sv_a*sv_b) < cos_turn*na*nb;
+}
+
+
 // The scores (jump of intensity) and the failures of the intensity threshold or of the rosette rejection
 // of the candidates pushed in the output, when the best ones are selected before these tests
 struct IntensityScores
@@ -405,9 +450,32 @@ inline void extractIntensityFeatures(
 }
 
 
+// Replaces the value `out` of the sorted vector `sorted` by `in`, keeping it sorted
+inline void slideSortedWindow(std::vector<double>& sorted, const double out, const double in)
+{
+    size_t k = std::lower_bound(sorted.begin(), sorted.end(), out) - sorted.begin();
+    if(in > out)
+    {
+        for(; (k + 1 < sorted.size()) && (sorted[k + 1] < in); ++k)
+        {
+            sorted[k] = sorted[k + 1];
+        }
+    }
+    else
+    {
+        for(; (k > 0) && (sorted[k - 1] > in); --k)
+        {
+            sorted[k] = sorted[k - 1];
+        }
+    }
+    sorted[k] = in;
+}
+
+
 // Intensity features of one channel (sorted by time, `ranges` its point ranges) with the spike detection
 // (see kIntensitySpikeDetection), appended to `output` with their score d/median(d) in `sc`. `excluded`
-// (may be null): the points refused before the cap (grazing); `rejected`: those failed after it (rosette)
+// (may be null): the points refused before the cap (grazing); `rejected` (may be empty): whether a point
+// fails after it (rosette)
 inline void extractSpikeIntensityFeatures(
         const std::vector<Pointd>& channel
         , const std::vector<double>& ranges
@@ -416,7 +484,7 @@ inline void extractSpikeIntensityFeatures(
         , const double min_range
         , std::vector<Pointd>& output
         , const std::vector<char>* excluded = nullptr
-        , const std::vector<char>* rejected = nullptr
+        , const std::function<bool(size_t)>& rejected = nullptr
         , IntensityScores* sc = nullptr)
 {
     const size_t n = channel.size();
@@ -440,12 +508,18 @@ inline void extractSpikeIntensityFeatures(
     const double max_spread = kIntensitySpikeSpreadFactor*(double)median_dt*(double)(w - 1);
     std::vector<double> d(n, -1.0);
     std::vector<double> pd(n, -1.0);     // the deviation tested: d, or the pulse deviation (kIntensitySpikePulse)
-    std::vector<double> window(w);
+    // The w values around j, sorted and slid along the channel (its middle element is the median)
+    std::vector<double> window(v.begin(), v.begin() + w);
+    std::sort(window.begin(), window.end());
     std::vector<double> side(h);
     std::vector<double> valid;
     valid.reserve(n);
     for(size_t j = h; j + h < n; ++j)
     {
+        if(j > h)
+        {
+            slideSortedWindow(window, v[j - h - 1], v[j + h]);
+        }
         if((ranges[j] < min_range) || (ranges[j] > params.max_feature_range))
         {
             continue;
@@ -458,8 +532,6 @@ inline void extractSpikeIntensityFeatures(
         {
             continue; // Not contiguous points
         }
-        std::copy(v.begin() + (j - h), v.begin() + (j + h + 1), window.begin());
-        std::nth_element(window.begin(), window.begin() + h, window.end());
         d[j] = std::abs(v[j] - window[h]);
         valid.push_back(d[j]);
         pd[j] = d[j];
@@ -489,6 +561,19 @@ inline void extractSpikeIntensityFeatures(
     // d could pass with a local deviation down to a quarter of the channel's (the others are far below any)
     const int L = kIntensitySpikeLocalHalf;
     std::vector<double> local;
+    // For the local tests: K*d (K*d < pd for every point without a d, as d = -1), and the prefix counts of
+    // the points with a d and of those with d == 0
+    std::vector<double> kd(n);
+    std::vector<int> valid_cum(n + 1, 0), zero_cum(n + 1, 0);
+    if(L > 0)
+    {
+        for(size_t q = 0; q < n; ++q)
+        {
+            kd[q] = kIntensitySpikeK*d[q];
+            valid_cum[q + 1] = valid_cum[q] + (d[q] >= 0.0);
+            zero_cum[q + 1] = zero_cum[q] + (d[q] == 0.0);
+        }
+    }
     for(size_t j = h; j + h < n; ++j)
     {
         if(d[j] < 0.0)
@@ -502,22 +587,40 @@ inline void extractSpikeIntensityFeatures(
             {
                 continue; // Cannot pass even with a local deviation of a quarter of the channel's
             }
-            local.clear();
+            // The test against the local median m (the element size/2 of the sorted local d) without sorting:
+            // K*m < pd iff at least size/2 + 1 local values x have K*x < pd (K*x is non-decreasing in x), and
+            // m == 0 iff at least size/2 + 1 of them are 0. The median itself is only computed for the points
+            // that pass, for their score
             const size_t lo = (j > (size_t)L) ? j - L : 0, hi = std::min(n, j + L + 1);
+            const size_t count = valid_cum[hi] - valid_cum[lo];
+            const size_t zeros = zero_cum[hi] - zero_cum[lo];
+            const double pdj = pd[j];
+            size_t below_all = 0;
             for(size_t q = lo; q < hi; ++q)
             {
-                if(d[q] >= 0.0)
-                {
-                    local.push_back(d[q]);
-                }
+                below_all += (kd[q] < pdj);
             }
-            if(local.size() >= 10)
+            const size_t below = below_all - ((hi - lo) - count);
+            if((count >= 10) && (zeros < count/2 + 1))
             {
-                std::nth_element(local.begin(), local.begin() + local.size()/2, local.end());
-                if(local[local.size()/2] > 0.0)
+                if(below < count/2 + 1)
                 {
-                    ref = local[local.size()/2];
+                    continue;
                 }
+                if((excluded != nullptr) && (*excluded)[j])
+                {
+                    continue;
+                }
+                local.clear();
+                for(size_t q = lo; q < hi; ++q)
+                {
+                    if(d[q] >= 0.0)
+                    {
+                        local.push_back(d[q]);
+                    }
+                }
+                std::nth_element(local.begin(), local.begin() + local.size()/2, local.end());
+                ref = local[local.size()/2];
             }
         }
         if(pd[j] <= kIntensitySpikeK*ref)
@@ -528,7 +631,7 @@ inline void extractSpikeIntensityFeatures(
         {
             continue;
         }
-        pushIntensityFeature(channel[j], pd[j]/ref, (rejected != nullptr) && (*rejected)[j], params, output, sc);
+        pushIntensityFeature(channel[j], pd[j]/ref, rejected && rejected(j), params, output, sc);
     }
 }
 
@@ -1291,20 +1394,18 @@ inline bool extractLidarFeatures(
     // The spike detection refuses the grazing points before the cap: the normals of the scan's sub-tiles
     // (all the channels at once), split back per channel
     std::vector<std::vector<char> > grazing;
-    if(kIntensitySpikeDetection && !kIntensitySmoothedDetection && !kIntensityAdaptiveDetection && (intensity_features != nullptr) && (!params.is_2d))
+    if(kIntensityGrazingFilter && kIntensitySpikeDetection && !kIntensitySmoothedDetection && !kIntensityAdaptiveDetection && (intensity_features != nullptr) && (!params.is_2d))
     {
-        std::vector<Pointd> all;
         std::vector<Vec3> all_p;
+        all_p.reserve(nb_channel_pts);
         for(const auto& ch : channels)
         {
-            all.insert(all.end(), ch.begin(), ch.end());
+            for(const auto& p : ch)
+            {
+                all_p.push_back(p.vec3());
+            }
         }
-        all_p.reserve(all.size());
-        for(const auto& p : all)
-        {
-            all_p.push_back(p.vec3());
-        }
-        const ScanObservability tiles = analyseScanObservability(all, all_p);
+        const ScanObservability tiles = analyseScanObservability(all_p);
         const double cos_graze = std::cos(kIntensityMaxIncidenceDeg*M_PI/180.0);
         grazing.resize(channels.size());
         size_t k = 0;
@@ -1354,14 +1455,21 @@ inline bool extractLidarFeatures(
         {
             if(!kIntensitySmoothedDetection && !kIntensityAdaptiveDetection)
             {
-                const std::vector<char> rejected = kRosetteRejection ? rosetteRejected(channels[i], non_spinning) : std::vector<char>();
+                // The spike detection only needs the rosette rejection at its features
+                const std::vector<char> rejected = (kRosetteRejection && !kIntensitySpikeDetection) ? rosetteRejected(channels[i], non_spinning) : std::vector<char>();
                 isc.score.clear();
                 isc.fail.clear();
                 const size_t intensity_start = intensity_features->size();
                 if(kIntensitySpikeDetection)
                 {
-                    extractSpikeIntensityFeatures(channels[i], ranges, params, median_dt, min_range, *intensity_features
-                            , grazing.empty() ? nullptr : &grazing[i], kRosetteRejection ? &rejected : nullptr, (kIntensityMaxFeatures > 0) ? &isc : nullptr);
+                    const std::vector<Pointd>& channel = channels[i];
+                    std::function<bool(size_t)> rosette;
+                    if(kRosetteRejection)
+                    {
+                        rosette = [&channel, non_spinning](const size_t j) { return rosetteRejectedAt(channel, non_spinning, j); };
+                    }
+                    extractSpikeIntensityFeatures(channel, ranges, params, median_dt, min_range, *intensity_features
+                            , grazing.empty() ? nullptr : &grazing[i], rosette, (kIntensityMaxFeatures > 0) ? &isc : nullptr);
                 }
                 else if(kIntensityWindowDetection)
                 {
