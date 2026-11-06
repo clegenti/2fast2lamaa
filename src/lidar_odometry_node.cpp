@@ -108,14 +108,9 @@ class LidarOdometryNode : public rclcpp::Node, public LidarOdometryPublisher
             params.unsorted_pc = readFieldBool(this, "unsorted_pc", false);
 
             params.planar_only = readFieldBool(this, "planar_only", false);
-            params.use_intensity = readFieldBool(this, "use_intensity", false);
-            params.velocity_prior_std = readFieldDouble(this, "velocity_prior_std", -1.0);
-            params.feature_dump_path = readFieldString(this, "feature_dump_path", "");
-            params.use_small_edges = readFieldBool(this, "use_small_edges", false);
+            params.use_advanced_features = readFieldBool(this, "use_advanced_features", false);
 
             params.publish_associations = readFieldBool(this, "publish_associations", false);
-            params.scan_observability_log_path = readFieldString(this, "scan_observability_log_path", "");
-            params.intensity_min_consecutive_scans = readFieldInt(this, "intensity_min_consecutive_scans", 1);
 
             pc_scale_ = readFieldDouble(this, "point_cloud_scale", 1.0);
 
@@ -588,11 +583,11 @@ class LidarOdometryNode : public rclcpp::Node, public LidarOdometryPublisher
             }
             if(!features.empty() && assoc_target_pub_)
             {
-                // With the local map, the point-to-point targets are the map points (see publishLocalMap)
+                // The point-to-point targets are the local map's points (see publishLocalMap)
                 std::vector<Pointd> geometric;
                 for(const auto& p : *features.front())
                 {
-                    if(!kPointFeaturesLocalMap || !isPointToPointType(p.type))
+                    if(!isPointToPointType(p.type))
                     {
                         geometric.push_back(p);
                     }
@@ -770,6 +765,7 @@ int main(int argc, char **argv)
     else
     {
         rclcpp::spin(node);
+        node->writeTrajectory();
     }
     rclcpp::shutdown();
     return 0;

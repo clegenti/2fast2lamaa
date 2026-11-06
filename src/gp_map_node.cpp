@@ -73,6 +73,11 @@ constexpr double kPriorWeightExponent = 1.0;
 const std::vector<double> kCoarseToFineLossScales = {10.0, 5.0, 2.0};
 constexpr int kCoarseToFineIterations = 10;
 
+// The adaptive scene scale only applies to scans whose points span more than this azimuth (in degrees,
+// counted in 10-degree bins): a spinning lidar's scans. A narrow field of view (the Livox's ~70 degrees)
+// sees a wedge of the scene whose spread understates its size, and the configured settings are kept
+constexpr double kAdaptiveMinAzimuthSpanDeg = 180.0;
+
 class GpMapNode: public rclcpp::Node, public GpMapPublisher
 {
     public:
@@ -273,11 +278,14 @@ class GpMapNode: public rclcpp::Node, public GpMapPublisher
             // Adaptive scene scale: the registration voxel and the loss scale of the fine registration
             // are tuned for a given size of scene, and a configuration meeting a much smaller one
             // downsamples structure it cannot spare and carries a loss that rejects nothing. When this
-            // is on, both follow the median range of every scan, `adaptive_reference_range` being the
-            // median the configured values were tuned for. The configured values stay the ceiling: the
-            // mode only ever makes them finer, and never past `adaptive_min_ratio` of them.
+            // is on, both follow the size of every scan, the square root of the middle eigenvalue of the
+            // covariance of its points (the width of a corridor or a tunnel, the radius of the ground seen
+            // in the open), `adaptive_reference_range` being the size the configured values were tuned
+            // for. The configured values stay the ceiling: the mode only ever makes them finer, and never
+            // past `adaptive_min_ratio` of them. Only for the scans that span more than
+            // kAdaptiveMinAzimuthSpanDeg in azimuth.
             adaptive_scene_scale_ = readFieldBool(this, "adaptive_scene_scale", false);
-            adaptive_reference_range_ = readFieldDouble(this, "adaptive_reference_range", 30.0);
+            adaptive_reference_range_ = readFieldDouble(this, "adaptive_reference_range", 4.0);
             adaptive_min_ratio_ = readFieldDouble(this, "adaptive_min_ratio", 0.25);
             if(adaptive_scene_scale_)
             {
@@ -507,6 +515,9 @@ class GpMapNode: public rclcpp::Node, public GpMapPublisher
 
 
         // Sub for time synchronised init_guess
+        // Whether the scan's intensity features take part in its registration (the odometry's flag, see
+        // kObservabilityFlagChannel; true until told otherwise)
+        bool intensity_registration_ = true;
         message_filters::Subscriber<sensor_msgs::msg::PointCloud2> pc_sub_;
         message_filters::Subscriber<geometry_msgs::msg::TransformStamped> pose_sub_;
         using SyncPolicy = message_filters::sync_policies::ExactTime<sensor_msgs::msg::PointCloud2, geometry_msgs::msg::TransformStamped>;
@@ -550,7 +561,7 @@ class GpMapNode: public rclcpp::Node, public GpMapPublisher
 
         // Adaptive scene scale, see the parameter read in the constructor
         bool adaptive_scene_scale_ = false;
-        double adaptive_reference_range_ = 30.0;
+        double adaptive_reference_range_ = 4.0;
         double adaptive_min_ratio_ = 0.25;
 
         std::atomic<bool> running_ = true;
@@ -1087,8 +1098,15 @@ class GpMapNode: public rclcpp::Node, public GpMapPublisher
             {
                 if(pts[i].type == kObservabilityInfo)
                 {
-                    directions.push_back(pts[i].vec3());
-                    eigenvalues.push_back(pts[i].i);
+                    if(pts[i].channel == kObservabilityFlagChannel)
+                    {
+                        intensity_registration_ = (pts[i].i > 0.5);
+                    }
+                    else
+                    {
+                        directions.push_back(pts[i].vec3());
+                        eigenvalues.push_back(pts[i].i);
+                    }
                     continue;
                 }
                 if(kept != i)
@@ -1116,7 +1134,8 @@ class GpMapNode: public rclcpp::Node, public GpMapPublisher
             }
         }
 
-        // Moves the intensity features of `pts` (and their covariances, when `covs` matches) to `ipts`/`icovs`
+        // Moves the point features of `pts` (the intensity features and the small edges, see isPointToPointType; and
+        // their covariances, when `covs` matches) to `ipts`/`icovs`
         static void takeIntensityFeatures(std::vector<Pointd>& pts, std::vector<Mat3>& covs, std::vector<Pointd>& ipts, std::vector<Mat3>& icovs)
         {
             const bool with_covs = !covs.empty() && (covs.size() == pts.size());
@@ -1124,7 +1143,7 @@ class GpMapNode: public rclcpp::Node, public GpMapPublisher
             size_t kept = 0;
             for(size_t i = 0; i < pts.size(); ++i)
             {
-                if(pts[i].type == kIntensityFeature)
+                if(isPointToPointType(pts[i].type))
                 {
                     ipts.push_back(pts[i]);
                     if(with_covs)
@@ -1148,7 +1167,7 @@ class GpMapNode: public rclcpp::Node, public GpMapPublisher
         }
 
         // Density filter of the incoming scan, carrying the per-point covariances when they are in use. The
-        // intensity features are not filtered: they are point features, all of them are kept
+        // point features (intensity, small edges) are not filtered: all of them are kept
         void filterScan(std::vector<Pointd>& pts, std::vector<Mat3>& covs)
         {
             std::vector<Pointd> ipts;
@@ -1176,10 +1195,47 @@ class GpMapNode: public rclcpp::Node, public GpMapPublisher
             }
         }
 
+        // The square root of the middle eigenvalue of the covariance of the scan's points (0 with fewer than 10)
+        static double getMiddleSpread(const std::vector<Pointd>& pts)
+        {
+            Vec3 sum = Vec3::Zero();
+            Mat3 outer = Mat3::Zero();
+            size_t n = 0;
+            for(const auto& p : pts)
+            {
+                const Vec3 v = p.vec3();
+                if((p.type == kInvalidPoint) || !v.allFinite())
+                    continue;
+                sum += v;
+                outer += v*v.transpose();
+                ++n;
+            }
+            if(n < 10)
+                return 0.0;
+            const Vec3 mean = sum/(double)n;
+            const Mat3 cov = outer/(double)n - mean*mean.transpose();
+            const Vec3 eig = Eigen::SelfAdjointEigenSolver<Mat3>(cov, Eigen::EigenvaluesOnly).eigenvalues();
+            return std::sqrt(std::max(eig[1], 0.0));
+        }
+
+        // The azimuth span of the scan's points, in degrees: 10 degrees per occupied 10-degree bin
+        static double getAzimuthSpanDeg(const std::vector<Pointd>& pts)
+        {
+            std::array<bool, 36> occupied{};
+            for(const auto& p : pts)
+            {
+                if((p.type == kInvalidPoint) || !std::isfinite(p.x) || !std::isfinite(p.y))
+                    continue;
+                const int bin = std::clamp((int)std::floor((std::atan2(p.y, p.x) + M_PI)/(2.0*M_PI)*36.0), 0, 35);
+                occupied[bin] = true;
+            }
+            return 10.0*std::count(occupied.begin(), occupied.end(), true);
+        }
+
         // Registration voxel size and loss scale for one scan. With the adaptive scene scale off, the
         // configured values come back untouched.
         //
-        // The ratio is the median range of the scan over the range the configuration was tuned for,
+        // The ratio is the size of the scan over the size the configuration was tuned for,
         // clamped to [adaptive_min_ratio, 1]: the mode only ever makes the settings finer, never
         // coarser than what the launch file asked for. The voxel follows the ratio directly, the loss
         // takes its square root: the loss parameter enters the Cauchy loss squared (the saturation of
@@ -1187,20 +1243,20 @@ class GpMapNode: public rclcpp::Node, public GpMapPublisher
         // what scales the saturation distance by `ratio`.
         std::pair<double, double> getAdaptiveRegistrationSettings(const std::vector<Pointd>& pts)
         {
-            if(!adaptive_scene_scale_)
+            if(!adaptive_scene_scale_ || (getAzimuthSpanDeg(pts) <= kAdaptiveMinAzimuthSpanDeg))
             {
                 return {downsample_size_, loss_scale_};
             }
-            const double median_range = getMedianRange(pts);
-            if(median_range <= 0.0)
+            const double size = getMiddleSpread(pts);
+            if(size <= 0.0)
             {
-                RCLCPP_WARN(this->get_logger(), "Adaptive scene scale: the scan holds no usable range, the configured settings are kept for this one");
+                RCLCPP_WARN(this->get_logger(), "Adaptive scene scale: the scan holds no usable spread, the configured settings are kept for this one");
                 return {downsample_size_, loss_scale_};
             }
-            const double ratio = std::clamp(median_range/adaptive_reference_range_, adaptive_min_ratio_, 1.0);
+            const double ratio = std::clamp(size/adaptive_reference_range_, adaptive_min_ratio_, 1.0);
             const double downsample_size = ratio*downsample_size_;
             const double loss_scale = std::sqrt(ratio)*loss_scale_;
-            RCLCPP_INFO(this->get_logger(), "Adaptive scene scale: median range %.2f m, ratio %.3f, registration voxel %.3f m, loss scale %.3f", median_range, ratio, downsample_size, loss_scale);
+            RCLCPP_DEBUG(this->get_logger(), "Adaptive scene scale: middle spread %.2f m, ratio %.3f, registration voxel %.3f m, loss scale %.3f", size, ratio, downsample_size, loss_scale);
             return {downsample_size, loss_scale};
         }
 
@@ -1211,8 +1267,8 @@ class GpMapNode: public rclcpp::Node, public GpMapPublisher
         // registered as it comes: useful for an already sparse input (the landmarks of a visual
         // front-end for instance), where merging points into voxel centroids only blurs them. It is
         // passed per scan rather than read from the member, as the adaptive scene scale shrinks it.
-        // The points for the registration: the scan downsampled (and capped to max_nb_pts_), except its intensity
-        // features, which are all kept as they are (point features: a voxel average of several would be a point
+        // The points for the registration: the scan downsampled (and capped to max_nb_pts_), except its point
+        // features (intensity, small edges), which are all kept as they are (point features: a voxel average of several would be a point
         // between them, matched to nothing) and appended after the others
         std::vector<Pointd> downsampleScan(const std::vector<Pointd>& pts_in, const std::vector<Mat3>& covs_in, std::vector<Mat3>& downsampled_covs, const bool per_type, const bool quadrant_balanced, const double downsample_size)
         {
@@ -1222,6 +1278,12 @@ class GpMapNode: public rclcpp::Node, public GpMapPublisher
             std::vector<Mat3> icovs;
             takeIntensityFeatures(pts, covs, ipts, icovs);
             std::vector<Pointd> out = downsampleScanGeometric(pts, covs, downsampled_covs, per_type, quadrant_balanced, downsample_size);
+            // Registered with only when the odometry says so (kObservabilityFlagChannel); always added to the map
+            if(!intensity_registration_)
+            {
+                ipts.clear();
+                icovs.clear();
+            }
             out.insert(out.end(), ipts.begin(), ipts.end());
             if(!downsampled_covs.empty() && (icovs.size() == ipts.size()))
             {

@@ -235,6 +235,10 @@ inline constexpr double kIntensityNnMaxDist = 1.0;
 // The cells of the point map's hash grid (independent of kIntensityNnMaxDist: the nearest point is searched in shells
 // of cells of growing distance, stopping once no closer point can remain)
 inline constexpr double kIntensityGridCell = 0.25;
+// The small geometric edges of the lidar odometry (kSmallEdgeToward, kSmallEdgeAway) are kept as the intensity
+// features are: a point map per side (IntensityPointMap, the same insertion and residual rules), each feature
+// queried in the map of its side, its residual weighted by this relative to the other points
+inline constexpr double kSmallEdgeFieldWeight = 1.0;
 
 
 // The intensity features of the map as points, without a field: a hash grid of cells of kIntensityGridCell,
@@ -349,6 +353,26 @@ class MapDistField {
         // Or, without kIntensityPointMap, their own distance field (a map fed with them only, same cell
         // size, no carving of its own: this map's is mirrored onto it)
         std::unique_ptr<MapDistField> intensity_field_;
+        // The small geometric edges of the map, as points, one map per side (kSmallEdgeToward, kSmallEdgeAway; null
+        // without intensity point map): fed and queried as intensity_
+        std::unique_ptr<IntensityPointMap> small_edge_toward_;
+        std::unique_ptr<IntensityPointMap> small_edge_away_;
+        // The point map of a small edge type (null for any other type, or without them)
+        IntensityPointMap* smallEdgeMap(const int type) const
+        {
+            return (type == kSmallEdgeToward) ? small_edge_toward_.get() : (type == kSmallEdgeAway) ? small_edge_away_.get() : nullptr;
+        }
+        // Whether a point of `type` is queried in a point map of its own that holds points (the intensity point map
+        // or field, a small edge map), not in this map's surface
+        bool hasPointMap(const int type) const
+        {
+            if(type == kIntensityFeature)
+            {
+                return hasIntensityField();
+            }
+            const IntensityPointMap* m = smallEdgeMap(type);
+            return (m != nullptr) && (m->size() > 0);
+        }
         // The weak translation directions of the scan being registered and their weakness in ]0, 1]
         // (see kWeakDirectionEigenvalue)
         std::vector<Vec3> weak_directions_;

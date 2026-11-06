@@ -72,6 +72,31 @@ class ZeroPrior : public ceres::CostFunction
         }
 };
 
+// Prior on a 3D vector with a std per component: (x - mean)/std, component-wise
+class DiagonalPrior : public ceres::SizedCostFunction<3, 3>
+{
+    private:
+        Vec3 mean_;
+        Vec3 inv_std_;
+
+    public:
+        DiagonalPrior(const Vec3& mean, const Vec3& std): mean_(mean), inv_std_(std.cwiseInverse()) {}
+
+        bool Evaluate(double const* const* parameters, double* residuals, double** jacobians) const override
+        {
+            Eigen::Map<const Vec3> x(parameters[0]);
+            Eigen::Map<Vec3> res(residuals);
+            res = inv_std_.cwiseProduct(x - mean_);
+            if((jacobians != nullptr) && (jacobians[0] != nullptr))
+            {
+                Eigen::Map<Eigen::Matrix<double, 3, 3, Eigen::RowMajor> > jac(jacobians[0]);
+                jac = inv_std_.asDiagonal();
+            }
+            return true;
+        }
+};
+
+
 class GaussianPrior : public ceres::CostFunction
 {
     private:

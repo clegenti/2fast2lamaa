@@ -1,6 +1,7 @@
 #pragma once
 
 #include "types.h"
+#include <array>
 #include <condition_variable>
 #include <mutex>
 #include <thread>
@@ -24,63 +25,78 @@ const double kAssociationFilterAngQuantum = 1.0;
 
 const int kMaxNbAssociationPerBin = 3;
 
-// Weight of the intensity feature residuals, relative to the other lidar residuals (use_intensity)
+// Weight of the intensity feature residuals, relative to the other lidar residuals (use_advanced_features)
 const double kIntensityResidualWeight = 1.0;
-// Weight of the small edge residuals, relative to the other lidar residuals (use_small_edges)
+// Weight of the small edge residuals, relative to the other lidar residuals (use_advanced_features)
 const double kSmallEdgeResidualWeight = 1.0;
-// Share of the intensity associations kept, the best ones by angular distance (the angle between the
-// source feature and its target seen from the sensor at the source's time): it does not penalise the
-// far features, which a metric distance would (the same angular error is more metres there), while
-// they are the ones that constrain the rotation and, in a tunnel, the joints of the lining seen across
-// its axis. At a half, about a quarter of the pairs kept are loose (more than 10 cm from the right
-// target with good poses), which the robust loss takes; a quarter was worse on the ENWIDE Ouster.
-// Only with kIntensityAdaptiveDetection
-const double kIntensityAssociationKeep = 0.5;
-// At most this many intensity features of a scan are association sources (a random subset): the
-// adaptive detection keeps 1000 or more on the Livox, too many loose pairs for the point-to-point
-// residuals. Only with kIntensityAdaptiveDetection
-const size_t kIntensityMaxSources = 300;
-// The intensity associations are made again as the state moves: the final optimisation of each window
-// runs as this many solves (sharing its iterations), the intensity features projected with the current
-// state and associated again before each, the planar and edge associations kept from the first. One
-// line per solve on stdout ("INTENSITY_REASSOC ...") tells how much the associations change
+// The point-to-point associations (intensity, small edges) are made again as the state moves: the final
+// optimisation of each window runs as this many solves, the point-to-point features projected with the current
+// state and associated again before each, the planar and edge associations kept from the first
 const int kIntensityReassociationSteps = 5;
-// Whether the intensity features are downsampled (feature_voxel_size, as the edges) before being
-// association sources. They are always all targets and all published
-const bool kIntensityDownsampleSources = false;
-// true: the point-to-point features (intensity and small edges) of the newest scan are registered to a
-// local map instead of to the previous scan's: the point-to-point features of the scans of the last
-// kLocalMapDuration seconds, each undistorted with the state it was last estimated with, in the frame of
-// the previous scan (the state's first time, t0). false: scan to scan, as the geometric features
-const bool kPointFeaturesLocalMap = true;
+// Iterations of each of these solves but the last (of the final optimisation's 25), the last taking the rest
+const int kIntensityStepIterations = 5;
+// The point-to-point features (intensity and small edges) of the newest scan are registered to a local map: the
+// point-to-point features of the scans of the last kLocalMapDuration seconds, each undistorted with the state it was
+// last estimated with, in the frame of the previous scan (the state's first time, t0)
 const double kLocalMapDuration = 1.0; // s
-// The initial guess of the next window's velocity: this window's velocity propagated to the next window's
-// start (true), or this window's start velocity rotated into the new frame (false)
-const bool kPropagateVelocityGuess = false;
-// Point-to-point associations: at most one source per target, the closest (the others are dropped)
-const bool kPointToPointUniqueTarget = false;
-// Test of the optimisation (0: off): once a window has converged, its start velocity is scaled by
-// 1 + kPerturbVelocityFactor and the final solve run again from there, with the window's final associations
-// kept (1) or associated again at each step as in the normal solve (2); the re-solved state is the one kept.
-// The converged, perturbed and re-solved displacements over the window, along the converged motion, go to
-// feature_dump_path + ".perturb.csv"
-// From re-association step kPointToPointTightFromStep of the final solve on, the point-to-point associations
-// whose source and target (projected with the state of that step) are further apart than
-// kPointToPointTightRadius (m) are dropped; <= 0: never
-const double kPointToPointTightRadius = 0.0;
-// The point-to-point features (intensity, small edges) matched to a line instead of a point: the closest
-// target and the next closest at least kPointToLineMinSeparation (m) from it (a point-to-point association
-// when there is no such second target)
-const bool kPointToPointAsLine = false;
-// The observations of the local map (point-to-point targets) of different scans within kLocalMapMergeRadius
-// (m) of each other merged into one target: 0 off, 1 the newest observation kept, 2 their centroid (named, for
-// feature_dump_path, by the newest), 3 the oldest observation kept
-const int kLocalMapMerge = 0;
-const double kLocalMapMergeRadius = 0.05;
-const double kPointToLineMinSeparation = 0.05;
-const int kPointToPointTightFromStep = 2;
-const int kPerturbResolve = 0;
-const double kPerturbVelocityFactor = 0.2;
+// The point-to-point features of the previous scan (the window's first part, t0 to t1) are registered to the local
+// map as well, its own copy in the map left out, as those of the newest scan are: the window's first part is then
+// tied to the map, not only to the newest scan. The weight of those residuals, relative to the newest scan's of the
+// same type
+const double kPreviousScanToMapWeight = 1.0;
+// Aids switched on in the weakly observable sections only (with use_advanced_features): a hysteresis on the minimum,
+// over the last kWeakObsWindow seconds, of the weakest translation eigenvalue (trace 1) of each new scan's geometry
+// (computeScanObservability, before the solve), a section starting below kWeakObsEnter and ending above
+// kWeakObsExit. Inside one: the advanced features are registered, the velocity prior is on (kWeakVelocityPriorStd)
+// and the gyroscope bias is checked against its filter, the window solved again with a prior when off (see
+// kWeakGyrBiasOutlierStd); outside, the three are off. The intensity features and the small edges are always
+// extracted, kept in the local map and published; gp_map registers with them only in the weak sections, as told by
+// the kObservabilityInfo point of channel kObservabilityFlagChannel (its value 1: point feature registration on)
+const double kWeakObsEnter = 0.02;
+const double kWeakObsExit = 0.03;
+const double kWeakObsWindow = 2.0;                      // s
+// The gyroscope bias held constant at the filter mean in the dynamic windows (IMU mode, filter initialised): a sample
+// of the window with an angular velocity norm above kGyrBiasLockGyrMin. Such a window does not update the filter
+const double kGyrBiasLockGyrMin = 2.0;                  // rad/s
+// The edge features of use_advanced_features (with planar_only) only where the scan has two dominant plane
+// directions (a corridor, a tunnel: the second smallest translation eigenvalue at least this share of the
+// information; about 0.4-0.5 in the tunnels, below 0.1 on open ground, where a single plane leaves two weak
+// directions)
+const double kWeakEdgesMinSecondEig = 0.15;
+const double kWeakVelocityPriorStd = 0.1;               // m/s
+// In the weakly observable sections, once the gyroscope bias filter is initialised: the window is solved without a
+// gyroscope bias prior, and when its gyroscope bias ends up further than kWeakGyrBiasOutlierStd times the filter's std
+// (at least kWeakGyrBiasOutlierMinStd) from the filter's mean (any axis), it is reset to that mean and the window
+// solved again with a prior of the filter's mean and std (per axis, at least kWeakGyrBiasPriorMinStd); such a window
+// does not update the filter, the others do
+const double kWeakGyrBiasOutlierStd = 3.0;
+const double kWeakGyrBiasOutlierMinStd = 2e-3;          // rad/s
+const double kWeakGyrBiasPriorMinStd = 1e-4;            // rad/s
+// IMU saturation: per window (configured mode IMU), the gyroscope is saturated when kSaturationRun consecutive
+// samples of one axis are strictly equal and at least kGyrSaturationMin in magnitude (the floor keeps the quantised
+// values of a still sensor out), the run lasting more than kGyrSaturationMinDuration (shorter peaks: the window stays
+// in IMU mode). The window is then solved in NO_IMU mode (constant linear and angular velocity), its angular velocity
+// starting from the mean of its gyroscope samples (clipped ones included) minus the filtered bias. The bias filters
+// are only updated by the windows solved in IMU mode
+const int kSaturationRun = 4;
+const double kGyrSaturationMin = 1.0;                   // rad/s
+const double kGyrSaturationMinDuration = 0.06;          // s
+// The type given to the targets left out of an association (no feature has it)
+const int kMaskedTarget = -1000;
+// The point-to-point features matched to a line where the local map is a line there, from a voxel map of the local
+// map's point-to-point features: voxels of kLineVoxelSize in a fixed frame, each holding the count, the sum and the
+// sum of the outer products of its points, incremented when a scan enters the local map and decremented when it
+// leaves; after each change, a voxel is a line when the points of the voxels whose centroid is within
+// kLineNeighbourRadius of its centroid (at least kLineMinNeighbours) have a largest variance at least kLineEigenRatio
+// times the second. At the association, the voxel of the closest target decides, and the partner is, of its
+// kLinePartnerCandidates nearest map targets, the one furthest along the line (at least kPointToLineMinSeparation
+// away): the source is matched to the line through the two. Elsewhere the association stays point to point
+const double kLineNeighbourRadius = 0.5;                // m
+const int kLineMinNeighbours = 5;
+const double kLineEigenRatio = 4.0;
+const double kLineVoxelSize = 0.25;                     // m
+const int kLinePartnerCandidates = 10;
+const double kPointToLineMinSeparation = 0.05;          // m
 
 struct LidarOdometryParams
 {
@@ -115,18 +131,17 @@ struct LidarOdometryParams
 
     bool planar_only = false; // If true, only use planar features (no edge features)
 
-    // If true, the intensity features (see extractIntensityFeatures) are extracted, used by the
-    // registration with a point-to-point residual to the closest intensity feature of the previous
-    // chunk (weighted by kIntensityResidualWeight), and published with the other features with the
-    // type kIntensityFeature
-    bool use_intensity = false;
-
-    // If true, the small geometric edges (see extractSmallEdgeFeatures) are extracted in two categories,
-    // the points that stand out of their surface toward the lidar (kSmallEdgeToward) and away from it
-    // (kSmallEdgeAway), and used by the registration with a point-to-point residual to the closest
-    // feature of the same category of the previous chunk (weighted by kSmallEdgeResidualWeight), and
-    // published with the other features
-    bool use_small_edges = false;
+    // If true, the features meant for the weakly observable sections (see kWeakObsEnter) are used:
+    //  - the intensity features (see extractSpikeIntensityFeatures), registered with a point-to-point residual
+    //    to the closest intensity feature of the local map (weighted by kIntensityResidualWeight), and published
+    //    with the other features with the type kIntensityFeature;
+    //  - the small geometric edges (see extractSmallEdgeFeatures), in two categories, the points that stand out
+    //    of their surface toward the lidar (kSmallEdgeToward) and away from it (kSmallEdgeAway), registered as the
+    //    intensity features (weighted by kSmallEdgeResidualWeight) and published;
+    //  - with planar_only, the edge features, extracted all the same and registered in the weakly observable
+    //    sections only (see kWeakEdgesMinSecondEig); they are not published (gp_map gets what it gets with
+    //    planar_only)
+    bool use_advanced_features = false;
 
     // If true, every registration publishes the data associations it is about to solve for, and
     // reports how far apart the associated points are before and after the solve. Meant for working
@@ -134,31 +149,6 @@ struct LidarOdometryParams
     // wrong. Off by default, as it projects the features one extra time and publishes two clouds and
     // a line per association at every scan.
     bool publish_associations = false;
-
-    // If not empty, the weak geometry of every scan (see lice/scan_observability.h: the scan
-    // undistorted with the initial guess of its state, divided into azimuth-elevation tiles, the
-    // spread of the tile normals) is written to this CSV file
-    std::string scan_observability_log_path = "";
-
-    // An intensity feature is only published (to gp_map) once it has been observed in this many scans
-    // in a row: after the optimisation, a feature continues the run of the previous scan's features
-    // within kIntensityRunRadius of it (both scans brought into the frame of the newest by the
-    // optimised state). 1: all published
-    int intensity_min_consecutive_scans = 1;
-
-    // If not empty, a binary dump of the point-to-point features and their associations, for the offline
-    // evaluation against a reference trajectory (scripts/feature_eval.py). Records, little endian:
-    //   'F' int64 t_scan, int32 n, n x {int64 t, int32 channel, int32 type, float32 intensity, float32 x, y, z}:
-    //       the point-to-point features of a scan, raw (lidar frame, not undistorted)
-    //   'A' int64 t0, int64 t1, int32 n_geometric, int32 n, n x {int32 type, int64 src_t, int32 src_channel,
-    //       int32 n_targets, n_targets x {int64 t, int32 channel}}: the point-to-point associations of the
-    //       window's final solve, the points named by their (time, channel), local map targets by their origin
-    std::string feature_dump_path = "";
-
-    // If > 0, a prior on the velocity at the start of the window (state_blocks_[3]): the velocity the
-    // previous window estimated at that same time, with this standard deviation (m/s, per axis). Not on
-    // the first window
-    double velocity_prior_std = -1.0;
 
     LidarOdometryMode mode = LidarOdometryMode::IMU;
 };
@@ -172,7 +162,8 @@ inline FeatureExtractionParams toFeatureExtractionParams(const LidarOdometryPara
     output.max_feature_range = params.max_feature_range;
     output.feature_voxel_size = params.feature_voxel_size;
     output.intensity_threshold = params.intensity_threshold;
-    output.planar_only = params.planar_only;
+    output.planar_only = params.planar_only && !params.use_advanced_features;
+    output.edges_keep_planar = params.planar_only && params.use_advanced_features;
     output.unsorted_pc = params.unsorted_pc;
     output.is_2d = is_2d;
     return output;
@@ -262,9 +253,6 @@ class LidarOdometry
         // Flag to indicate if the node is running
         bool running_ = false;
         bool synchronous_publish_ = false;
-        // createProblemAssociateAndOptimise with fixed_associations keeps all of them (none associated again)
-        bool keep_all_associations_ = false;
-        std::ofstream perturb_log_;
         bool last_waiting_for_imu_ = false;   // under data_cv_mutex_
 
         // Mutex to access the incoming data (point clouds and IMU)
@@ -306,8 +294,6 @@ class LidarOdometry
 
         ////// Variables to perform scan splitting (from raw point cloud chunks)
         int64_t median_dt_ = -1;
-        // The intensity noise of the sensor per direction, for the intensity features (use_intensity)
-        IntensityNoiseMap intensity_noise_map_;
 
 
         // Current odometry state
@@ -326,10 +312,6 @@ class LidarOdometry
         ceres::LossFunction* loss_function_;
         double lidar_weight_ = 1.0;
 
-        State prev_state_;
-        std::vector<Vec3> prev_state_blocks_;
-        Vec7 prev_state_calib_;
-
 
         // For bias initialisation
         Vec3 acc_bias_sum_ = Vec3::Zero();
@@ -337,8 +319,8 @@ class LidarOdometry
         int bias_count_ = 0;
         // Low pass filter of the biases (used once bias_count_ reaches the init count)
         Vec3 acc_bias_filt_ = Vec3::Zero();
-        // The velocity prior of the next window (see LidarOdometryParams::velocity_prior_std), in the frame of
-        // its start, from the previous window's state; whether there is one yet
+        // The velocity prior of the next window (see kWeakVelocityPriorStd), in the frame of its start, from the
+        // previous window's state; whether there is one yet
         Vec3 velocity_prior_ = Vec3::Zero();
         bool has_velocity_prior_ = false;
         Vec3 gyr_bias_filt_ = Vec3::Zero();
@@ -350,8 +332,6 @@ class LidarOdometry
         int64_t last_bias_time_ = 0;
         static constexpr int kBiasInitCount = 10;
         static constexpr double kBiasTimeConstant = 20.0; // seconds
-        // The low-pass filter of the gyroscope bias ignores the estimates further than 3 std from its output
-        static constexpr bool kGyrBiasOutlierRejection = false;
 
 
 
@@ -378,10 +358,8 @@ class LidarOdometry
 
         // The weak geometry of the newest scan (chunk 1), undistorted with the state as predicted
         // (before the optimisation), in the frame of the IMU at t1 (the frame of the published scan):
-        // the kObservabilityInfo points appended to the published scan for gp_map, and written to
-        // params_.scan_observability_log_path when it is set
+        // the kObservabilityInfo points appended to the published scan for gp_map
         std::vector<Pointd> computeScanObservability(const State& state, const int64_t t1);
-        std::ofstream scan_observability_log_;
 
 
         // Sub function of optimise() that does the heavy lifting: data association and optimisation
@@ -392,14 +370,10 @@ class LidarOdometry
                 , const std::set<int>& types
                 , const int nb_iter=50
                 , bool vel_only = false
-                // When given: these associations (the non-intensity ones of a previous solve) are kept,
-                // and only the intensity features are associated again
+                // When given: these associations (the geometric ones of a previous solve) are kept, and only the
+                // point-to-point features (intensity, small edges) are associated again
                 , const std::vector<DataAssociation>* fixed_associations = nullptr
-                // >= 0: the solve's index among the re-associations of the window, for the log
-                , const int reassociation_step = -1
                 );
-        // The intensity associations of the previous solve of the window, for the log
-        std::vector<DataAssociation> previous_intensity_associations_;
 
 
         // Helper function to project points using the continuous preintegrated state
@@ -409,18 +383,13 @@ class LidarOdometry
             const State& state,
             const std::vector<Vec3>& state_blocks,
             const Vec7& state_calib,
-            const int only_chunk = -1,
-            // When given (with only_chunk), the position of the sensor for each point of that chunk
-            std::vector<Vec3>* origins = nullptr) const;
+            const int only_chunk = -1) const;
 
 
-        // `source_origins`, when given: the position of the sensor for each source (the last sparse
-        // chunk), for the angular distance of the intensity associations (kIntensityAssociationKeep)
         std::vector<DataAssociation> getDataAssociations(
                 const std::set<int>& types
                 , const std::vector<std::shared_ptr<std::vector<Pointd> > >& pts
-                , const std::vector<std::shared_ptr<std::vector<Pointd> > >& sparse_pts
-                , const std::vector<Vec3>* source_origins = nullptr);
+                , const std::vector<std::shared_ptr<std::vector<Pointd> > >& sparse_pts);
 
 
         // Add the state blocks to the problem
@@ -447,21 +416,61 @@ class LidarOdometry
         // Prepare the state blocks for the next optimisation
         void prepareNextState(const State& state);
 
-        // The local map of the point-to-point features (see kPointFeaturesLocalMap): one entry per scan,
+        // The local map of the point-to-point features (see kLocalMapDuration): one entry per scan,
         // its points in the IMU frame (the calibration applied) of the frame at `local_map_t_` (the
         // t0 of the next optimisation: -1 when empty). Only touched by the optimisation thread
         struct LocalMapScan
         {
             int64_t t;
             std::vector<Pointd> pts;
+            // The points in the fixed frame of the line voxel map, as inserted
+            std::vector<Vec3> world;
         };
         std::deque<LocalMapScan> local_map_;
-        // The (time, channel) each target of the last targetsWithLocalMap call came from (for feature_dump_path)
-        std::vector<std::pair<int64_t, int> > target_origin_;
-        std::ofstream feature_dump_;
-        void dumpFeatures(const std::vector<std::shared_ptr<std::vector<Pointd> > >& features,
-                const std::vector<std::shared_ptr<std::vector<Pointd> > >& sparse_features,
-                const std::vector<DataAssociation>& associations, const int64_t t0, const int64_t t1, const bool first);
+        // Per target of the last targetsWithLocalMap call: whether it is the previous scan's own copy in the local map
+        // (left out of the previous scan's associations, see kPreviousScanToMapWeight)
+        std::vector<char> target_is_previous_scan_;
+        // Per target of the last targetsWithLocalMap call: whether it is a point of the local map
+        std::vector<char> target_is_map_;
+        // The line voxel map (see kLineVoxelSize): per point-to-point type, the voxels in a fixed frame; the pose of the
+        // local map's frame (local_map_t_) in it
+        struct LineVoxel
+        {
+            int n = 0;
+            Vec3 sum = Vec3::Zero();
+            Mat3 outer = Mat3::Zero();
+            bool line = false;
+            Vec3 dir = Vec3::Zero();
+        };
+        std::map<int, ankerl::unordered_dense::map<GridIndex, LineVoxel> > line_voxels_;
+        Mat3 R_wm_ = Mat3::Identity();
+        Vec3 p_wm_ = Vec3::Zero();
+        GridIndex lineVoxelKey(const Vec3& w) const;
+        // Adds (sign 1, filling scan.world) or removes (sign -1) a scan of the local map, listing the voxels changed
+        void lineVoxelChange(LocalMapScan& scan, const int sign, std::vector<std::pair<int, GridIndex> >& changed);
+        // The line test of the voxels within kLineNeighbourRadius of the changed ones
+        void lineVoxelClassify(const std::vector<std::pair<int, GridIndex> >& changed);
+        // The voxel of a point of the local map's frame (nullptr if none)
+        const LineVoxel* lineVoxelAt(const int type, const Vec3& p_map) const;
+        // In a weakly observable section (see kWeakObsEnter), as of the current window
+        bool weak_observability_ = false;
+        // The second smallest translation eigenvalue of the newest scan (share of its information, see kWeakEdgesMinSecondEig)
+        double trans_eig1_ = 0.0;
+        // The current window's solve has the gyroscope bias prior (see kWeakGyrBiasOutlierStd), after a first solve flagged it
+        bool gyr_prior_active_ = false;
+        // The window's gyroscope bias held at the filter mean (see kGyrBiasLockGyrMin)
+        bool gyr_locked_ = false;
+        // The mode of the current window (see kSaturationRun: degraded from params_.mode on IMU saturation)
+        LidarOdometryMode window_mode_ = LidarOdometryMode::IMU;
+        // The angular velocity at the next window's start (body frame there), the starting value of a NO_IMU window
+        Vec3 next_ang_vel_ = Vec3::Zero();
+        // Whether one of the samples has kSaturationRun strictly equal values of at least min_abs on an axis, the run
+        // lasting more than min_duration (s, from its first sample to its last)
+        static bool isSaturated(const std::vector<ugpm::ImuSample>& samples, const double min_abs, const double min_duration = 0.0);
+        // The weakest translation eigenvalue of the recent scans (time ns, value), over kWeakObsWindow
+        std::deque<std::pair<int64_t, double> > recent_weakest_eig_;
+        // The velocity prior std of the current window (<= 0: none)
+        double velocityPriorStd() const { return (params_.use_advanced_features && weak_observability_) ? kWeakVelocityPriorStd : -1.0; }
         int64_t local_map_t_ = -1;
         // The point-to-point features of `features`, in the IMU frame at the first time of `state`
         std::vector<Pointd> undistortPointFeatures(const std::vector<Pointd>& features, const State& state) const;
@@ -474,29 +483,10 @@ class LidarOdometry
         // frame at t1 (the next t0) and drops the scans older than kLocalMapDuration
         void updateLocalMap(const State& state, const std::vector<Pointd>& chunk, const int64_t t1);
 
-        // Update the current pose
-        void updateCurrentPose(const int64_t t0, const int64_t t1);
-
         // Publish the odometry results and launch the point cloud correction/publishing thread
         void publishResults(const State& state, const std::vector<Pointd>& observability_pts = std::vector<Pointd>());
 
-        // The intensity features of the newest chunk with an association in the last optimisation
-        // (keyed by time and channel): the only ones published with the undistorted scan
-        std::set<std::pair<int64_t, int> > associated_intensity_;
 
-        // The intensity features of the last published scan (in its frame, the IMU at its t1) and their
-        // runs of consecutive scans (see intensity_min_consecutive_scans); the t1 of that frame
-        std::mutex intensity_runs_mutex_;
-        std::vector<Vec3> prev_intensity_pts_;
-        std::vector<int> prev_intensity_runs_;
-        int64_t prev_intensity_t_ = -1;
-        // Removes from `pc` (the scan undistorted into the frame at t1) the intensity features whose run
-        // is shorter than intensity_min_consecutive_scans; `rel_rot`, `rel_pos`: the frame at t0 (the
-        // previous scan's) in the frame at t1
-        void filterIntensityRuns(std::vector<Pointd>& pc, const int64_t t0, const int64_t t1, const Mat3& rel_rot, const Vec3& rel_pos);
-        // Removes from the intensity features of the newest chunk those seen at a grazing angle (above
-        // kIntensityMaxIncidenceDeg from the normal of their planar sub-tile, see scan_observability.h)
-        void removeGrazingIntensity(const std::vector<Pointd>& raw, const std::vector<Vec3>& pts, const std::vector<Vec3>& normals);
 
         // Correct the point cloud chunks and publish them
         void correctAndPublishPc(

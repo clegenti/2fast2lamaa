@@ -791,6 +791,8 @@ MapDistField::MapDistField(const MapDistFieldOptions& options, GpMapPublisher* p
         if(kIntensityPointMap)
         {
             intensity_.reset(new IntensityPointMap());
+            small_edge_toward_.reset(new IntensityPointMap());
+            small_edge_away_.reset(new IntensityPointMap());
         }
         else
         {
@@ -814,6 +816,13 @@ void MapDistField::clear()
     if(intensity_)
     {
         intensity_->clear();
+    }
+    for(IntensityPointMap* m : {small_edge_toward_.get(), small_edge_away_.get()})
+    {
+        if(m != nullptr)
+        {
+            m->clear();
+        }
     }
     if(intensity_field_)
     {
@@ -1082,6 +1091,14 @@ Mat4 MapDistField::registerPts(const std::vector<Pointd>& pts, const Mat4& pose,
         }
     }
 
+    // The small edges, only when they are queried in the map of their side (they fall back on this one otherwise)
+    for(size_t i = 0; i < pts.size(); i++)
+    {
+        if((smallEdgeMap(pts[i].type) != nullptr) && hasPointMap(pts[i].type))
+        {
+            weights[i] *= kSmallEdgeFieldWeight;
+        }
+    }
     // Only when they are queried in the intensity field (they fall back on this one otherwise)
     if(hasIntensityField())
     {
@@ -1536,6 +1553,8 @@ void MapDistField::addPts(const std::vector<Pointd>& pts, const Mat4& pose, cons
     // The intensity features kept by the checks below, in the frame of the scan, for the intensity
     // field (which applies the pose itself)
     std::vector<Pointd> intensity_pts;
+    // The small edges of each side, in the map frame, for their point maps
+    std::vector<Vec3> toward_pts, away_pts;
 
     // Project the points to the map frame
     double min_point_time = std::numeric_limits<double>::max();
@@ -1570,6 +1589,14 @@ void MapDistField::addPts(const std::vector<Pointd>& pts, const Mat4& pose, cons
         if((intensity_ || intensity_field_) && (pts_to_add[i].type == kIntensityFeature))
         {
             intensity_pts.push_back(pts_to_add[i]);
+            if(!intensity_in_surface_)
+            {
+                continue;
+            }
+        }
+        if(smallEdgeMap(pts_to_add[i].type) != nullptr)
+        {
+            ((pts_to_add[i].type == kSmallEdgeToward) ? toward_pts : away_pts).push_back(temp_pt);
             if(!intensity_in_surface_)
             {
                 continue;
@@ -1622,6 +1649,25 @@ void MapDistField::addPts(const std::vector<Pointd>& pts, const Mat4& pose, cons
                 world.push_back(R*p.vec3() + t);
             }
             intensity_->addScan(world, opt_.intensity_min_consecutive_scans);
+        }
+    }
+    // Into the small edge point maps, as into the intensity one
+    for(const auto& [m, side_pts] : {std::make_pair(small_edge_toward_.get(), &toward_pts), std::make_pair(small_edge_away_.get(), &away_pts)})
+    {
+        if(m == nullptr)
+        {
+            continue;
+        }
+        if(!intensity_in_surface_)
+        {
+            for(const Vec3& p : *side_pts)
+            {
+                m->insert(p);
+            }
+        }
+        else
+        {
+            m->addScan(*side_pts, opt_.intensity_min_consecutive_scans);
         }
     }
     // addPts dereferences its first point before checking the size, so an empty set is not given
@@ -1719,11 +1765,15 @@ std::vector<Pointd> MapDistField::freeSpaceCarving(const std::vector<Pointd>& pt
         delete neighbor_cell;
         // The same voxels freed in the intensity point map: the one in free space, and the cell that
         // stood for it here
-        if(intensity_)
+        for(IntensityPointMap* m : {intensity_.get(), small_edge_toward_.get(), small_edge_away_.get()})
         {
+            if(m == nullptr)
+            {
+                continue;
+            }
             for(const Vec3 v : {Vec3(std::get<0>(map_index), std::get<1>(map_index), std::get<2>(map_index)), Vec3(victim.x, victim.y, victim.z)})
             {
-                intensity_->eraseInBox(v*cell_size_, (v + Vec3::Ones())*cell_size_);
+                m->eraseInBox(v*cell_size_, (v + Vec3::Ones())*cell_size_);
             }
         }
         if(intensity_field_)
@@ -1786,6 +1836,17 @@ std::vector<Pointd> MapDistField::getFeaturePts()
             pts.back().type = kIntensityFeature;
         }
     }
+    for(const int type : {kSmallEdgeToward, kSmallEdgeAway})
+    {
+        if(const IntensityPointMap* m = smallEdgeMap(type))
+        {
+            for(const Vec3& p : m->points())
+            {
+                pts.push_back(Pointd(p[0], p[1], p[2], int64_t(0)));
+                pts.back().type = type;
+            }
+        }
+    }
     if(intensity_field_)
     {
         std::vector<Pointd> intensity_pts = intensity_field_->getPts();
@@ -1830,6 +1891,10 @@ double MapDistField::queryDistField(const Vec3& pt, const bool field, const int 
     if((type == kIntensityFeature) && hasIntensityField())
     {
         return kIntensityPointMap ? intensity_->nearest(pt).first : intensity_field_->queryDistField(pt, field);
+    }
+    if(hasPointMap(type))
+    {
+        return smallEdgeMap(type)->nearest(pt).first;
     }
     double dist = std::numeric_limits<double>::max();
     const bool use_edge = opt_.edge_field && (type == 2) && cells_.numEdges() > 0;
@@ -1929,6 +1994,10 @@ std::pair<double, Vec3> MapDistField::queryDistFieldAndGrad(const Vec3& pt, cons
     if((type == kIntensityFeature) && hasIntensityField())
     {
         return kIntensityPointMap ? intensity_->nearest(pt) : intensity_field_->queryDistFieldAndGrad(pt, field);
+    }
+    if(hasPointMap(type))
+    {
+        return smallEdgeMap(type)->nearest(pt);
     }
     double dist = std::numeric_limits<double>::max();
     Vec3 grad = Vec3::Zero();
@@ -2102,6 +2171,17 @@ void MapDistField::writeMap(const std::string& filename)
         {
             pts.push_back(Pointd(p[0], p[1], p[2], int64_t(0)));
             pts.back().type = kIntensityFeature;
+        }
+    }
+    for(const int type : {kSmallEdgeToward, kSmallEdgeAway})
+    {
+        if(const IntensityPointMap* m = smallEdgeMap(type))
+        {
+            for(const Vec3& p : m->points(true))
+            {
+                pts.push_back(Pointd(p[0], p[1], p[2], int64_t(0)));
+                pts.back().type = type;
+            }
         }
     }
     if(intensity_field_)

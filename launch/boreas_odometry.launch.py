@@ -8,7 +8,7 @@ from ament_index_python.packages import get_package_prefix
 
 min_range = float(5.0)
 max_range = float(200.0)
-voxel_size = float(0.3)
+voxel_size = float(0.20)
 
 key_framing = True
 key_frame_dist_thr = float(10.0)
@@ -45,7 +45,7 @@ def generate_launch_description():
                 {'max_feature_range': float(max_range)},
                 {'feature_voxel_size': float(voxel_size)},
                 {"max_associations_per_type": 1000},
-                {"planar_only": False},
+                {"planar_only": True},
                 {"minimum_intensity": 2.0},
                 {"mode": "imu"},  # State representation mode: imu (acc and gyr preint), gyr (gyr preint and const vel), no_imu (const linear and angular vel)
 
@@ -66,7 +66,7 @@ def generate_launch_description():
 
                 # In case the point cloud is not sorted by time, set this to True
                 {"unsorted_pc": False},
-                {"use_intensity": True}
+                {"use_advanced_features": True}
 
             ],
             output='screen',
@@ -85,6 +85,8 @@ def generate_launch_description():
             parameters=[
                 {"voxel_size": float(voxel_size)},
                 {"max_num_pts_for_registration": 8000},
+                {"adaptive_scene_scale": True},
+                {"adaptive_reference_range": 4.0},
 
                 {"key_framing": key_framing},
                 {"key_framing_dist_thr": key_frame_dist_thr},

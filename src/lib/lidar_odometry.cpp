@@ -11,7 +11,7 @@
 #include "nanoflann.hpp"
 #include "ankerl/unordered_dense.h"
 #include <ctime>
-#include <chrono>
+#include <set>
 
 
 // ---- Conditioning of the target triplets/pairs a data association is built on -------------------
@@ -310,8 +310,8 @@ void LidarOdometry::splitAndFeatureExtraction(std::shared_ptr<std::vector<Pointd
     std::vector<Pointd> intensity_features;
     std::vector<Pointd> small_edge_features;
     if(!extractLidarFeatures(*pc, toFeatureExtractionParams(params_, is_2d_), median_dt_, *output, sparse_features.get(),
-                params_.use_intensity ? &intensity_features : nullptr, &intensity_noise_map_,
-                params_.use_small_edges ? &small_edge_features : nullptr))
+                params_.use_advanced_features ? &intensity_features : nullptr,
+                params_.use_advanced_features ? &small_edge_features : nullptr))
     {
         return;
     }
@@ -324,20 +324,10 @@ void LidarOdometry::splitAndFeatureExtraction(std::shared_ptr<std::vector<Pointd
     // The intensity features join the other features (the targets, and what is published) and the
     // sparse ones (the sources), all of them, not downsampled: an intensity feature is a point of an
     // edge, and the voxel downsampling of the edges kept one per feature_voxel_size along it (the cap of
-    // max_associations_per_type still applies to the sources). With the adaptive detection, a feature is
-    // only published if it is associated (see associated_intensity_)
+    // max_associations_per_type still applies to the sources)
     if(!intensity_features.empty())
     {
-        std::vector<Pointd> sparse_intensity = (kIntensityDownsampleSources && !kIntensityAdaptiveDetection)
-                ? downsamplePointCloudSubset(intensity_features, params_.feature_voxel_size) : intensity_features;
-        if(kIntensityAdaptiveDetection && (sparse_intensity.size() > kIntensityMaxSources))
-        {
-            std::vector<Pointd> sampled;
-            sampled.reserve(kIntensityMaxSources);
-            std::sample(sparse_intensity.begin(), sparse_intensity.end(), std::back_inserter(sampled), kIntensityMaxSources, pointSelectionRng());
-            sparse_intensity.swap(sampled);
-        }
-        sparse_features->insert(sparse_features->end(), sparse_intensity.begin(), sparse_intensity.end());
+        sparse_features->insert(sparse_features->end(), intensity_features.begin(), intensity_features.end());
         output->insert(output->end(), intensity_features.begin(), intensity_features.end());
     }
 
@@ -414,14 +404,81 @@ std::tuple<std::vector<std::shared_ptr<std::vector<Pointd> > >, std::vector<std:
 
 
 
+bool LidarOdometry::isSaturated(const std::vector<ugpm::ImuSample>& samples, const double min_abs, const double min_duration)
+{
+    for(int k = 0; k < 3; ++k)
+    {
+        int run = 1;
+        size_t run_start = 0;
+        for(size_t i = 1; i < samples.size(); ++i)
+        {
+            const double v = samples[i].data[k];
+            if((v == samples[i-1].data[k]) && (std::abs(v) >= min_abs))
+            {
+                ++run;
+            }
+            else
+            {
+                run = 1;
+                run_start = i;
+            }
+            if((run >= kSaturationRun) && (samples[i].t - samples[run_start].t > min_duration))
+            {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+
 void LidarOdometry::optimise()
-{   
+{
 
     // Get the data for optimisation
     auto [features, sparse_features, imu_data, t0, t1] = getDataForOptimisation();
 
 
-    State state(imu_data, nanosToImuTime(t0), 200.0, params_.mode);
+    // The window's mode (see kSaturationRun): degraded where the gyroscope saturates
+    window_mode_ = params_.mode;
+    if(!first_optimisation_ && (params_.mode == LidarOdometryMode::IMU) && isSaturated(imu_data.gyr, kGyrSaturationMin, kGyrSaturationMinDuration))
+    {
+        window_mode_ = LidarOdometryMode::NO_IMU;
+    }
+    // In NO_IMU, the gyroscope bias block is the angular velocity: the mean of the window's gyroscope samples without
+    // the bias, or the previous window's at this start if there is no sample
+    if((window_mode_ == LidarOdometryMode::NO_IMU) && (params_.mode != LidarOdometryMode::NO_IMU))
+    {
+        state_blocks_[1] = next_ang_vel_;
+        const double t_start = nanosToImuTime(t0);
+        Vec3 sum = Vec3::Zero();
+        int n = 0;
+        for(const auto& s : imu_data.gyr)
+        {
+            if(s.t >= t_start)
+            {
+                sum += Vec3(s.data[0], s.data[1], s.data[2]);
+                ++n;
+            }
+        }
+        if(n > 0)
+        {
+            const Vec3 gyr_bias = (bias_count_ >= kBiasInitCount) ? gyr_bias_filt_ : ((bias_count_ > 0) ? Vec3(gyr_bias_sum_/bias_count_) : Vec3::Zero());
+            state_blocks_[1] = sum/n - gyr_bias;
+        }
+    }
+    // A dynamic window (see kGyrBiasLockGyrMin): the gyroscope bias held at the filter mean
+    gyr_locked_ = false;
+    if((window_mode_ == LidarOdometryMode::IMU) && !first_optimisation_ && (bias_count_ >= kBiasInitCount))
+    {
+        double max_gyr = 0.0;
+        for(const auto& s : imu_data.gyr)
+        {
+            max_gyr = std::max(max_gyr, Vec3(s.data[0], s.data[1], s.data[2]).norm());
+        }
+        gyr_locked_ = (max_gyr > kGyrBiasLockGyrMin);
+    }
+    State state(imu_data, nanosToImuTime(t0), 200.0, window_mode_);
 
     // Initialize the state on the first optimisation
     if(first_optimisation_)
@@ -429,16 +486,16 @@ void LidarOdometry::optimise()
         initState(imu_data);
         current_time_ = t0;
     }
-    else
-    {
-        updateCurrentPose(t0, t1);
-    }
 
 
     // Before the solve: the weak directions of the scan, for gp_map's registration
     const std::vector<Pointd> observability_pts = computeScanObservability(state, t1);
+    if(gyr_locked_)
+    {
+        state_blocks_[1] = gyr_bias_filt_;
+    }
 
-    if(kPointFeaturesLocalMap && (params_.use_intensity || params_.use_small_edges))
+    if(params_.use_advanced_features)
     {
         features[0] = targetsWithLocalMap(features[0], state, t0);
     }
@@ -447,13 +504,18 @@ void LidarOdometry::optimise()
     if(params_.planar_only)
     {
         types = {1};
+        // The edge features in the weakly observable sections only (use_advanced_features)
+        if(params_.use_advanced_features && weak_observability_ && (trans_eig1_ >= kWeakEdgesMinSecondEig))
+        {
+            types.insert(2);
+            types.insert(3);
+        }
     }
-    if(params_.use_intensity)
+    // The intensity features and the small edges: point-to-point (point-to-line on a line of the local map)
+    // (only in the weakly observable sections)
+    if(params_.use_advanced_features && weak_observability_)
     {
         types.insert(kIntensityFeature);
-    }
-    if(params_.use_small_edges && !params_.planar_only)
-    {
         types.insert(kSmallEdgeToward);
         types.insert(kSmallEdgeAway);
     }
@@ -477,78 +539,48 @@ void LidarOdometry::optimise()
 
     // The final optimisation: with the intensity features, in kIntensityReassociationSteps solves, the
     // intensity features associated again before each with the state as it is
-    const bool has_point_to_point = (params_.use_intensity && types.count(kIntensityFeature)) || types.count(kSmallEdgeToward);
+    const bool has_point_to_point = types.count(kIntensityFeature) || types.count(kSmallEdgeToward);
     const int steps = has_point_to_point ? kIntensityReassociationSteps : 1;
-    const int iter_per_step = std::max(1, 25/steps);
-    std::vector<DataAssociation> final_associations = createProblemAssociateAndOptimise(features, sparse_features, state, types, iter_per_step,
-            false, nullptr, steps > 1 ? 0 : -1);
-    const std::vector<DataAssociation> first_associations = final_associations;
-    for(int step = 1; step < steps; ++step)
+    // Every solve but the last gets kIntensityStepIterations of the 25 iterations, the last one the rest
+    const int step_iter = steps > 1 ? kIntensityStepIterations : 25;
+    const int last_iter = std::max(1, 25 - (steps - 1)*step_iter);
+    auto finalSolve = [&]()
     {
-        final_associations = createProblemAssociateAndOptimise(features, sparse_features, state, types, iter_per_step,
-                false, &first_associations, step);
+        std::vector<DataAssociation> associations = createProblemAssociateAndOptimise(features, sparse_features, state, types, steps > 1 ? step_iter : last_iter);
+        const std::vector<DataAssociation> first = associations;
+        for(int step = 1; step < steps; ++step)
+        {
+            const int iter = (step == steps - 1) ? last_iter : step_iter;
+            associations = createProblemAssociateAndOptimise(features, sparse_features, state, types, iter, false, &first);
+        }
+        return associations;
+    };
+    gyr_prior_active_ = false;
+    std::vector<DataAssociation> final_associations = finalSolve();
+    // In a weakly observable section: a gyroscope bias far from its filter, the window solved again from the filter's
+    // mean with a prior of the filter's mean and std (see kWeakGyrBiasOutlierStd)
+    if(params_.use_advanced_features && weak_observability_ && (bias_count_ >= kBiasInitCount) && (window_mode_ == LidarOdometryMode::IMU) && !gyr_locked_
+            && ((state_blocks_[1] - gyr_bias_filt_).array().abs() > kWeakGyrBiasOutlierStd*gyr_bias_var_.array().sqrt().max(kWeakGyrBiasOutlierMinStd)).any())
+    {
+        gyr_prior_active_ = true;
+        state_blocks_[1] = gyr_bias_filt_;
+        final_associations = finalSolve();
     }
 
-    // Test of the optimisation (kPerturbResolve): from a perturbed start velocity, solve the window again
-    if(kPerturbResolve != 0)
+    // The pose at t1 from this window's own solve: the pose at t0 (the previous window's t1), then the window's
+    // motion to t1 (as the local map is moved with)
+    if(!first_optimisation_)
     {
-        auto displacement = [&]() {
-            const auto [p1, r1] = state.query(nanosToImuTime(t1), state_blocks_[0], state_blocks_[1], state_blocks_[2], state_blocks_[3]);
-            (void)r1;
-            return p1;
-        };
-        const Vec3 d_conv = displacement();
-        const Vec3 u = (d_conv.norm() > 1e-6) ? Vec3(d_conv.normalized()) : Vec3::UnitX();
-        const Vec3 v_conv = state_blocks_[3];
-        state_blocks_[3] = v_conv*(1.0 + kPerturbVelocityFactor);
-        const Vec3 d_start = displacement();
-        if(kPerturbResolve == 1)
-        {
-            keep_all_associations_ = true;
-            createProblemAssociateAndOptimise(features, sparse_features, state, types, 25, false, &final_associations, -1);
-            keep_all_associations_ = false;
-        }
-        else
-        {
-            final_associations = createProblemAssociateAndOptimise(features, sparse_features, state, types, iter_per_step, false, nullptr, -1);
-            const std::vector<DataAssociation> first = final_associations;
-            for(int step = 1; step < steps; ++step)
-            {
-                final_associations = createProblemAssociateAndOptimise(features, sparse_features, state, types, iter_per_step, false, &first, -1);
-            }
-        }
-        const Vec3 d_res = displacement();
-        if(!params_.feature_dump_path.empty())
-        {
-            if(!perturb_log_.is_open())
-            {
-                perturb_log_.open(params_.feature_dump_path + ".perturb.csv");
-                perturb_log_ << "t1,d_conv,d_start,d_resolved,d_resolved_across,speed_conv,speed_resolved" << std::endl;
-            }
-            perturb_log_ << t1 << "," << d_conv.norm() << "," << d_start.dot(u) << "," << d_res.dot(u) << "," << (d_res - d_res.dot(u)*u).norm()
-                         << "," << v_conv.norm() << "," << state_blocks_[3].norm() << std::endl;
-        }
-    }
-
-    // The intensity features of the newest chunk that found a target: the ones published
-    associated_intensity_.clear();
-    for(const auto& assoc : final_associations)
-    {
-        if(assoc.type == kIntensityFeature)
-        {
-            const Pointd& p = sparse_features.back()->at(assoc.feature_id);
-            associated_intensity_.insert({p.t, p.channel});
-        }
-    }
-
-    if(!params_.feature_dump_path.empty())
-    {
-        dumpFeatures(features, sparse_features, final_associations, t0, t1, first_optimisation_);
+        const auto [p1, r1] = state.query(nanosToImuTime(t1), state_blocks_[0], state_blocks_[1], state_blocks_[2], state_blocks_[3]);
+        current_pose_mutex_.lock();
+        std::tie(current_pos_, current_rot_) = combineTransforms(current_pos_, current_rot_, p1, r1);
+        current_time_ = t1;
+        current_pose_mutex_.unlock();
     }
 
     publishResults(state, observability_pts);
 
-    if(kPointFeaturesLocalMap && (params_.use_intensity || params_.use_small_edges))
+    if(params_.use_advanced_features)
     {
         updateLocalMap(state, *features[1], t1);
     }
@@ -572,7 +604,6 @@ std::vector<Pointd> LidarOdometry::computeScanObservability(const State& state, 
     {
         return {};
     }
-    const auto t_start = std::chrono::steady_clock::now();
     // Undistorted with the predicted state, into the frame of the IMU at the start of the scan
     const std::vector<std::shared_ptr<std::vector<Pointd> > > projected = projectPoints({raw}, state, state_blocks_, state_calib_);
     const auto [p1, r1] = state.query(nanosToImuTime(t1), state_blocks_[0], state_blocks_[1], state_blocks_[2], state_blocks_[3]);
@@ -582,15 +613,30 @@ std::vector<Pointd> LidarOdometry::computeScanObservability(const State& state, 
     {
         pts[i] = R1_t*(projected[0]->at(i).vec3() - p1);
     }
-    const auto t_projected = std::chrono::steady_clock::now();
     const ScanObservability obs = analyseScanObservability(*raw, pts);
-    const auto t_analysed = std::chrono::steady_clock::now();
-    if(params_.use_intensity && kIntensityGrazingFilter)
+    // The weakly observable sections (see kWeakObsEnter): hysteresis on the weakest translation eigenvalue
+    if(obs.num_tiles > 0)
     {
-        removeGrazingIntensity(*raw, pts, obs.point_normals);
+        recent_weakest_eig_.push_back({t1, obs.trans_eigenvalues[0]});
+        trans_eig1_ = obs.trans_eigenvalues[1];
+        while(!recent_weakest_eig_.empty() && (t1 - recent_weakest_eig_.front().first > (int64_t)(kWeakObsWindow*1e9)))
+        {
+            recent_weakest_eig_.pop_front();
+        }
+        double e0 = std::numeric_limits<double>::max();
+        for(const auto& [t, e] : recent_weakest_eig_)
+        {
+            e0 = std::min(e0, e);
+        }
+        if(!weak_observability_ && (e0 < kWeakObsEnter))
+        {
+            weak_observability_ = true;
+        }
+        else if(weak_observability_ && (e0 > kWeakObsExit))
+        {
+            weak_observability_ = false;
+        }
     }
-    const double proj_ms = std::chrono::duration<double, std::milli>(t_projected - t_start).count();
-    const double analysis_ms = std::chrono::duration<double, std::milli>(t_analysed - t_projected).count();
 
     // The translation directions as points of the published scan (eigenvalues in increasing order: rank 0
     // is the weakest)
@@ -602,167 +648,12 @@ std::vector<Pointd> LidarOdometry::computeScanObservability(const State& state, 
             info.push_back(Pointd(Vec3(obs.trans_directions.col(k)), t1, obs.trans_eigenvalues[k], k, kObservabilityInfo));
         }
     }
-    if(params_.scan_observability_log_path.empty())
+    // Whether gp_map registers with the intensity features of this scan (no direction: ignored as one)
+    if(params_.use_advanced_features)
     {
-        return info;
+        info.push_back(Pointd(Vec3::Zero(), t1, weak_observability_ ? 1.0 : 0.0, kObservabilityFlagChannel, kObservabilityInfo));
     }
-
-    if(!scan_observability_log_.is_open())
-    {
-        scan_observability_log_.open(params_.scan_observability_log_path);
-        scan_observability_log_ << "t_ns,proj_ms,analysis_ms,num_tiles,num_planar_tiles,num_linear_tiles,num_scattered_tiles,"
-                "trans_eig0,trans_eig1,trans_eig2,trans_dir0_x,trans_dir0_y,trans_dir0_z,trans_dir1_x,trans_dir1_y,trans_dir1_z,trans_dir2_x,trans_dir2_y,trans_dir2_z,"
-                "rot_eig0,rot_eig1,rot_eig2,rot_dir0_x,rot_dir0_y,rot_dir0_z,rot_dir1_x,rot_dir1_y,rot_dir1_z,rot_dir2_x,rot_dir2_y,rot_dir2_z\n";
-    }
-    scan_observability_log_ << t1 << "," << proj_ms << "," << analysis_ms << "," << obs.num_tiles << "," << obs.num_planar_tiles << "," << obs.num_linear_tiles << "," << obs.num_scattered_tiles;
-    for(const auto& [eig, dirs] : {std::make_pair(obs.trans_eigenvalues, obs.trans_directions), std::make_pair(obs.rot_eigenvalues, obs.rot_directions)})
-    {
-        for(int k = 0; k < 3; ++k)
-        {
-            scan_observability_log_ << "," << eig[k];
-        }
-        for(int k = 0; k < 3; ++k)
-        {
-            for(int j = 0; j < 3; ++j)
-            {
-                scan_observability_log_ << "," << dirs(j, k);
-            }
-        }
-    }
-    scan_observability_log_ << "\n";
-    scan_observability_log_.flush();
     return info;
-}
-
-
-void LidarOdometry::removeGrazingIntensity(const std::vector<Pointd>& raw, const std::vector<Vec3>& pts, const std::vector<Vec3>& normals)
-{
-    pc_mutex_.lock();
-    std::shared_ptr<std::vector<Pointd> > features = pc_chunk_features_.at(1);
-    std::shared_ptr<std::vector<Pointd> > sparse = pc_chunk_features_sparse_.at(1);
-    pc_mutex_.unlock();
-    // The intensity features of the chunk, by time and channel (they are copies of its raw points)
-    std::set<std::pair<int64_t, int> > keys;
-    for(const auto& p : *features)
-    {
-        if(p.type == kIntensityFeature)
-        {
-            keys.insert({p.t, p.channel});
-        }
-    }
-    if(keys.empty())
-    {
-        return;
-    }
-    // The ray in the frame of `pts` (the IMU at t1): from the lidar's position there, the motion during
-    // the scan left out
-    const Vec3 lidar_origin = state_calib_.segment<3>(4);
-    const double cos_graze = std::cos(kIntensityMaxIncidenceDeg*M_PI/180.0);
-    std::set<std::pair<int64_t, int> > grazing;
-    const size_t n = std::min({raw.size(), pts.size(), normals.size()});
-    for(size_t i = 0; i < n; ++i)
-    {
-        if(keys.count({raw[i].t, raw[i].channel}) == 0)
-        {
-            continue;
-        }
-        const Vec3 ray = pts[i] - lidar_origin;
-        const double ray_norm = ray.norm();
-        if((normals[i].squaredNorm() < 0.5) || (ray_norm <= 0.0))
-        {
-            continue; // No planar normal: no way to tell, kept
-        }
-        if(std::abs(normals[i].dot(ray))/(normals[i].norm()*ray_norm) < cos_graze)
-        {
-            grazing.insert({raw[i].t, raw[i].channel});
-        }
-    }
-    if(grazing.empty())
-    {
-        return;
-    }
-    auto drop = [&](std::vector<Pointd>& v) {
-        v.erase(std::remove_if(v.begin(), v.end(), [&](const Pointd& p) {
-            return (p.type == kIntensityFeature) && (grazing.count({p.t, p.channel}) > 0);
-        }), v.end());
-    };
-    pc_mutex_.lock();
-    drop(*features);
-    drop(*sparse);
-    pc_mutex_.unlock();
-}
-
-
-void LidarOdometry::filterIntensityRuns(std::vector<Pointd>& pc, const int64_t t0, const int64_t t1, const Mat3& rel_rot, const Vec3& rel_pos)
-{
-    std::lock_guard<std::mutex> lock(intensity_runs_mutex_);
-    if(t1 <= prev_intensity_t_)
-    {
-        return; // An older scan published after a newer one: leave the runs as they are
-    }
-    // The previous scan's features, if it is the scan right before (its frame is the one at t0), in the
-    // frame at t1, hashed in cells of the radius: the neighbours of a point are in the 27 cells around its own
-    auto key = [](const Vec3& p) {
-        return GridIndex((int)std::floor(p[0]/kIntensityRunRadius), (int)std::floor(p[1]/kIntensityRunRadius), (int)std::floor(p[2]/kIntensityRunRadius));
-    };
-    std::vector<Vec3> prev;
-    ankerl::unordered_dense::map<GridIndex, std::vector<int> > grid;
-    if(prev_intensity_t_ == t0)
-    {
-        prev.reserve(prev_intensity_pts_.size());
-        for(size_t j = 0; j < prev_intensity_pts_.size(); ++j)
-        {
-            prev.push_back(rel_rot*prev_intensity_pts_[j] + rel_pos);
-            grid[key(prev.back())].push_back((int)j);
-        }
-    }
-    const double radius2 = kIntensityRunRadius*kIntensityRunRadius;
-    std::vector<Vec3> current_pts;
-    std::vector<int> current_runs;
-    std::vector<Pointd> kept;
-    kept.reserve(pc.size());
-    for(const auto& p : pc)
-    {
-        if(p.type != kIntensityFeature)
-        {
-            kept.push_back(p);
-            continue;
-        }
-        const Vec3 v = p.vec3();
-        const GridIndex k = key(v);
-        int previous = 0;
-        for(int dx = -1; dx <= 1; ++dx)
-        {
-            for(int dy = -1; dy <= 1; ++dy)
-            {
-                for(int dz = -1; dz <= 1; ++dz)
-                {
-                    const auto it = grid.find(GridIndex(std::get<0>(k) + dx, std::get<1>(k) + dy, std::get<2>(k) + dz));
-                    if(it == grid.end())
-                    {
-                        continue;
-                    }
-                    for(const int j : it->second)
-                    {
-                        if((prev[j] - v).squaredNorm() <= radius2)
-                        {
-                            previous = std::max(previous, prev_intensity_runs_[j]);
-                        }
-                    }
-                }
-            }
-        }
-        current_pts.push_back(v);
-        current_runs.push_back(previous + 1);
-        if(current_runs.back() >= params_.intensity_min_consecutive_scans)
-        {
-            kept.push_back(p);
-        }
-    }
-    pc.swap(kept);
-    prev_intensity_pts_ = std::move(current_pts);
-    prev_intensity_runs_ = std::move(current_runs);
-    prev_intensity_t_ = t1;
 }
 
 
@@ -830,8 +721,7 @@ std::vector<DataAssociation> LidarOdometry::createProblemAssociateAndOptimise(
         , const std::set<int>& types
         , const int nb_iter
         , bool vel_only
-        , const std::vector<DataAssociation>* fixed_associations
-        , const int reassociation_step)
+        , const std::vector<DataAssociation>* fixed_associations)
 {
     // Perform the optimisation
     ceres::Solver::Options options;
@@ -850,23 +740,54 @@ std::vector<DataAssociation> LidarOdometry::createProblemAssociateAndOptimise(
         state_blocks_,
         state_calib_,
         0);
-    std::vector<Vec3> source_origins;
     std::vector<std::shared_ptr<std::vector<Pointd> > > projected_sparse_features = projectPoints(
         sparse_pts,
         state,
         state_blocks_,
         state_calib_,
-        (int)sparse_pts.size() - 1,
-        &source_origins);
+        (int)sparse_pts.size() - 1);
 
+    // The previous scan's point-to-point features registered to the local map too (kPreviousScanToMapWeight): projected
+    // with the state as the newest scan's, associated to the targets but its own copy in the map (masked by their
+    // type, so that the target indexes stay those of pts.front()). The associations have pc_id 0: the residuals
+    // undistort their sources with the state, as those of the newest scan
+    const bool previous_to_map = (sparse_pts.size() >= 2) && (target_is_previous_scan_.size() == pts.front()->size());
+    std::vector<std::shared_ptr<std::vector<Pointd> > > previous_sources, masked_targets;
+    if(previous_to_map)
+    {
+        previous_sources = projectPoints({sparse_pts.front()}, state, state_blocks_, state_calib_, 0);
+        projected_sparse_features.front() = previous_sources[0];
+        auto masked = std::make_shared<std::vector<Pointd> >(*projected_features.front());
+        for(size_t j = 0; j < masked->size(); ++j)
+        {
+            if(target_is_previous_scan_[j])
+            {
+                (*masked)[j].type = kMaskedTarget;
+            }
+        }
+        masked_targets = {masked};
+    }
+    auto previousScanAssociations = [&](const std::set<int>& types_in)
+    {
+        std::set<int> p2p_types;
+        for(const int type : types_in)
+        {
+            if(isPointToPointType(type))
+            {
+                p2p_types.insert(type);
+            }
+        }
+        if(!previous_to_map || p2p_types.empty())
+        {
+            return std::vector<DataAssociation>();
+        }
+        // One target cloud and one source cloud: pc_id and the target cloud id are both 0
+        return getDataAssociations(p2p_types, masked_targets, previous_sources);
+    };
 
 
     std::vector<DataAssociation> data_associations;
-    if((fixed_associations != nullptr) && keep_all_associations_)
-    {
-        data_associations = *fixed_associations;
-    }
-    else if(fixed_associations != nullptr)
+    if(fixed_associations != nullptr)
     {
         // The other associations kept, the point-to-point ones (intensity, small edges) made again with the current state
         std::set<int> point_to_point_types;
@@ -884,75 +805,16 @@ std::vector<DataAssociation> LidarOdometry::createProblemAssociateAndOptimise(
                 data_associations.push_back(a);
             }
         }
-        const std::vector<DataAssociation> intensity = getDataAssociations(point_to_point_types, projected_features, projected_sparse_features, &source_origins);
+        const std::vector<DataAssociation> intensity = getDataAssociations(point_to_point_types, projected_features, projected_sparse_features);
         data_associations.insert(data_associations.end(), intensity.begin(), intensity.end());
+        const std::vector<DataAssociation> previous = previousScanAssociations(point_to_point_types);
+        data_associations.insert(data_associations.end(), previous.begin(), previous.end());
     }
     else
     {
-        data_associations = getDataAssociations(types, projected_features, projected_sparse_features, &source_origins);
-    }
-
-    // Past the first steps of the final solve, only the point-to-point associations closer than the tight radius
-    if((kPointToPointTightRadius > 0.0) && (reassociation_step >= kPointToPointTightFromStep))
-    {
-        const double r2 = kPointToPointTightRadius*kPointToPointTightRadius;
-        std::vector<DataAssociation> kept;
-        kept.reserve(data_associations.size());
-        for(const auto& a : data_associations)
-        {
-            if(isPointToPointType(a.type))
-            {
-                const Vec3& s = projected_sparse_features.at(a.pc_id)->at(a.feature_id).vec3();
-                const Vec3& t = projected_features.at(a.target_ids[0].first)->at(a.target_ids[0].second).vec3();
-                if((s - t).squaredNorm() > r2)
-                {
-                    continue;
-                }
-            }
-            kept.push_back(a);
-        }
-        data_associations.swap(kept);
-    }
-
-    // How the intensity associations change from one solve to the next
-    if(reassociation_step >= 0)
-    {
-        std::map<int, int> target_of;
-        std::vector<double> dist;
-        std::vector<DataAssociation> intensity;
-        for(const auto& a : data_associations)
-        {
-            if(a.type != kIntensityFeature)
-            {
-                continue;
-            }
-            intensity.push_back(a);
-            target_of[a.feature_id] = a.target_ids[0].second;
-            dist.push_back((projected_sparse_features.back()->at(a.feature_id).vec3() - projected_features.front()->at(a.target_ids[0].second).vec3()).norm());
-        }
-        double median_dist = 0.0;
-        if(!dist.empty())
-        {
-            std::nth_element(dist.begin(), dist.begin() + dist.size()/2, dist.end());
-            median_dist = dist[dist.size()/2];
-        }
-        int common = 0, changed = 0;
-        if(reassociation_step > 0)
-        {
-            for(const auto& a : previous_intensity_associations_)
-            {
-                const auto it = target_of.find(a.feature_id);
-                if(it != target_of.end())
-                {
-                    common++;
-                    changed += (it->second != a.target_ids[0].second);
-                }
-            }
-        }
-        std::cout << "INTENSITY_REASSOC t " << (pts.empty() || pts.back()->empty() ? 0 : pts.back()->back().t) << " step " << reassociation_step
-                  << " pairs " << intensity.size() << " median_dist_cm " << 100.0*median_dist
-                  << " common " << common << " changed_pct " << (common > 0 ? 100.0*changed/common : 0.0) << std::endl;
-        previous_intensity_associations_ = intensity;
+        data_associations = getDataAssociations(types, projected_features, projected_sparse_features);
+        const std::vector<DataAssociation> previous = previousScanAssociations(types);
+        data_associations.insert(data_associations.end(), previous.begin(), previous.end());
     }
 
     // What the solver is about to be fed, for the eyes
@@ -972,7 +834,8 @@ std::vector<DataAssociation> LidarOdometry::createProblemAssociateAndOptimise(
     // functions refer to it, so that it outlives them.
     std::unique_ptr<LidarResiduals> lidar_residuals;
     std::unique_ptr<StateCacheCallback> state_cache_callback;
-    if(params_.mode != LidarOdometryMode::NO_IMU)
+    // (the state cache follows the IMU mode's model: the other modes evaluate the state point by point)
+    if(window_mode_ == LidarOdometryMode::IMU)
     {
         lidar_residuals = std::make_unique<LidarResiduals>(state);
         state_cache_callback = std::make_unique<StateCacheCallback>(state, state_blocks_[0], state_blocks_[1], state_blocks_[2], state_blocks_[3], lidar_residuals.get());
@@ -986,14 +849,19 @@ std::vector<DataAssociation> LidarOdometry::createProblemAssociateAndOptimise(
     addBlocks(problem, vel_only);
     addLidarResiduals(problem, data_associations, pts, sparse_pts, state, lidar_residuals.get());
 
-    if(params_.mode == LidarOdometryMode::IMU)
+    if(window_mode_ == LidarOdometryMode::IMU)
     {
         ZeroPrior* prior = new ZeroPrior(3, 1.0);
         problem.AddResidualBlock(prior, NULL, state_blocks_[0].data());
     }
-    if((params_.velocity_prior_std > 0.0) && has_velocity_prior_)
+    if((velocityPriorStd() > 0.0) && has_velocity_prior_)
     {
-        problem.AddResidualBlock(new VectorPrior(velocity_prior_, params_.velocity_prior_std), NULL, state_blocks_[3].data());
+        problem.AddResidualBlock(new VectorPrior(velocity_prior_, velocityPriorStd()), NULL, state_blocks_[3].data());
+    }
+    // The gyroscope bias tied to the (frozen) filter in the weakly observable sections (see kWeakGyrBiasOutlierStd)
+    if(gyr_prior_active_)
+    {
+        problem.AddResidualBlock(new DiagonalPrior(gyr_bias_filt_, gyr_bias_var_.cwiseSqrt().cwiseMax(kWeakGyrBiasPriorMinStd)), NULL, state_blocks_[1].data());
     }
 
     // Solve the problem
@@ -1011,8 +879,7 @@ std::vector<std::shared_ptr<std::vector<Pointd> > > LidarOdometry::projectPoints
         const State& state,
         const std::vector<Vec3>& state_blocks,
         const Vec7& state_calib,
-        const int only_chunk,
-        std::vector<Vec3>* origins) const
+        const int only_chunk) const
 {
     // Prepare the output vector
     std::vector<std::shared_ptr<std::vector<Pointd> > > output(pts.size());
@@ -1052,11 +919,6 @@ std::vector<std::shared_ptr<std::vector<Pointd> > > LidarOdometry::projectPoints
             continue;
         }
         output[i]->resize(pts[i]->size());
-        const bool with_origins = (origins != nullptr) && ((int)i == only_chunk);
-        if(with_origins)
-        {
-            origins->resize(pts[i]->size());
-        }
 
         for(size_t j = 0; j < pts[i]->size(); ++j)
         {
@@ -1064,10 +926,6 @@ std::vector<std::shared_ptr<std::vector<Pointd> > > LidarOdometry::projectPoints
             const int k = state.closestStateId(nanosToImuTime(pt.t));
             const Vec3 p_W = R_W_L[k] * pt.vec3() + t_W_L[k];
             output[i]->at(j) = Pointd(p_W, pt.t, pt.i, pt.channel, pt.type);
-            if(with_origins)
-            {
-                (*origins)[j] = t_W_L[k];
-            }
         }
     }
     return output;
@@ -1078,8 +936,7 @@ std::vector<std::shared_ptr<std::vector<Pointd> > > LidarOdometry::projectPoints
 std::vector<DataAssociation> LidarOdometry::getDataAssociations(
         const std::set<int>& types
         , const std::vector<std::shared_ptr<std::vector<Pointd> > >& pts
-        , const std::vector<std::shared_ptr<std::vector<Pointd> > >& sparse_pts
-        , const std::vector<Vec3>* source_origins)
+        , const std::vector<std::shared_ptr<std::vector<Pointd> > >& sparse_pts)
 {
     // Prepare the output vector and precompute the maximum distance parameter
     std::vector<DataAssociation> data_associations;
@@ -1174,9 +1031,10 @@ std::vector<DataAssociation> LidarOdometry::getDataAssociations(
     for(const auto& [type, quadrants]: temp_type_to_ids)
     {
         std::mt19937 rng((uint32_t)(window_seed ^ (window_seed >> 32)) + 7919u*(uint32_t)type);
+        const size_t budget = 2*params_.max_associations_per_type;
         for(size_t i = 0; i < quadrants.size(); i++)
         {
-            int cap = (int)((2*params_.max_associations_per_type - source_downsampled_ids[type].size()) / (quadrants.size() - i));
+            int cap = (int)((budget - source_downsampled_ids[type].size()) / (quadrants.size() - i));
             if(cap <= 0)
                 break;
             if(quadrants[i].size() > (size_t)(cap))
@@ -1335,7 +1193,7 @@ std::vector<DataAssociation> LidarOdometry::getDataAssociations(
             else if(isPointToPointType(type))
             {
                 // Point to point: the closest feature of the same type of the target within max_feature_dist
-                search(temp_feature, kPointToPointAsLine ? kEdgeCandidates : 1);
+                search(temp_feature, 1);
                 if(nn.empty())
                     continue;
 
@@ -1344,16 +1202,34 @@ std::vector<DataAssociation> LidarOdometry::getDataAssociations(
                 data_association.feature_id = ids[i];
                 data_association.type = type;
                 data_association.target_ids.push_back(std::make_pair(target_id, nn[0]));
-                if(kPointToPointAsLine)
+                // Point to line where the local map is a line (see kLineVoxelSize): the voxel of the closest target (a
+                // point of the local map) decides, the partner along its line
+                const int first = nn[0];
+                if((target_is_map_.size() == target->size()) && target_is_map_[first])
                 {
-                    // Point to line: the next closest target at least kPointToLineMinSeparation from the first
-                    const Vec3 first = target->at(nn[0]).vec3();
-                    for(size_t m = 1; m < nn.size(); ++m)
+                    const Vec3 p0 = target->at(first).vec3();
+                    const LineVoxel* v = lineVoxelAt(type, p0);
+                    if((v != nullptr) && v->line)
                     {
-                        if((target->at(nn[m]).vec3() - first).norm() >= kPointToLineMinSeparation)
+                        const Vec3 dir = R_wm_.transpose()*v->dir;
+                        search(p0, kLinePartnerCandidates);
+                        int partner = -1;
+                        double best = kPointToLineMinSeparation;
+                        for(const int q : nn)
                         {
-                            data_association.target_ids.push_back(std::make_pair(target_id, nn[m]));
-                            break;
+                            if((q == first) || !target_is_map_[q])
+                                continue;
+                            const Vec3 d = target->at(q).vec3() - p0;
+                            const double along = std::abs(d.dot(dir));
+                            if((d.norm() >= kPointToLineMinSeparation) && (along >= best))
+                            {
+                                best = along;
+                                partner = q;
+                            }
+                        }
+                        if(partner >= 0)
+                        {
+                            data_association.target_ids.push_back(std::make_pair(target_id, partner));
                         }
                     }
                 }
@@ -1375,64 +1251,6 @@ std::vector<DataAssociation> LidarOdometry::getDataAssociations(
     {
         thread.join();
     }
-
-    // At most one source per target for the point-to-point associations: the closest source keeps it
-    if(kPointToPointUniqueTarget)
-    {
-        for(auto& [type, assocs] : associations_per_type)
-        {
-            if(!isPointToPointType(type) || assocs.empty())
-            {
-                continue;
-            }
-            std::map<std::pair<int, int>, std::pair<double, size_t> > best;
-            for(size_t a = 0; a < assocs.size(); ++a)
-            {
-                const auto& tg = assocs[a].target_ids[0];
-                const double d = (source_features->at(assocs[a].feature_id).vec3() - target_features->at(tg.second).vec3()).squaredNorm();
-                auto it = best.find(tg);
-                if((it == best.end()) || (d < it->second.first))
-                {
-                    best[tg] = {d, a};
-                }
-            }
-            std::vector<DataAssociation> kept;
-            kept.reserve(best.size());
-            for(const auto& [tg, da] : best)
-            {
-                kept.push_back(assocs[da.second]);
-            }
-            assocs.swap(kept);
-        }
-    }
-
-
-    // The intensity associations: only the best kIntensityAssociationKeep of them, by angular distance
-    // seen from the sensor at the source's time
-    if(kIntensityAdaptiveDetection && (associations_per_type.count(kIntensityFeature) > 0) && (source_origins != nullptr)
-            && (source_origins->size() == source_features->size()))
-    {
-        auto& assocs = associations_per_type[kIntensityFeature];
-        std::vector<std::pair<double, size_t> > angles;
-        angles.reserve(assocs.size());
-        for(size_t a = 0; a < assocs.size(); ++a)
-        {
-            const Vec3& o = source_origins->at(assocs[a].feature_id);
-            const Vec3 u_s = (source_features->at(assocs[a].feature_id).vec3() - o).normalized();
-            const Vec3 u_t = (target_features->at(assocs[a].target_ids[0].second).vec3() - o).normalized();
-            angles.push_back({std::acos(std::clamp(u_s.dot(u_t), -1.0, 1.0)), a});
-        }
-        const size_t n_keep = (size_t)std::ceil(kIntensityAssociationKeep*angles.size());
-        std::sort(angles.begin(), angles.end());
-        std::vector<DataAssociation> kept;
-        kept.reserve(n_keep);
-        for(size_t a = 0; a < n_keep; ++a)
-        {
-            kept.push_back(assocs[angles[a].second]);
-        }
-        assocs.swap(kept);
-    }
-
     // Already capped at max_associations_per_type per type by the search
     for(const auto& pair: associations_per_type)
     {
@@ -1478,10 +1296,14 @@ void LidarOdometry::addBlocks(ceres::Problem& problem, bool vel_only)
         problem.SetParameterBlockConstant(state_blocks_[2].data());
     }
 
-    if(params_.mode != LidarOdometryMode::IMU)
+    if(window_mode_ != LidarOdometryMode::IMU)
     {
         problem.SetParameterBlockConstant(state_blocks_[0].data());
         problem.SetParameterBlockConstant(state_blocks_[2].data());
+    }
+    if(gyr_locked_ && !vel_only)
+    {
+        problem.SetParameterBlockConstant(state_blocks_[1].data());
     }
 }
 
@@ -1500,9 +1322,14 @@ void LidarOdometry::addLidarResiduals(ceres::Problem& problem
     {
         ceres::CostFunction* cost_function;
         const int assoc_type = data_associations[i].type;
-        const double weight = (assoc_type == kIntensityFeature) ? lidar_weight_*kIntensityResidualWeight
+        double weight = (assoc_type == kIntensityFeature) ? lidar_weight_*kIntensityResidualWeight
                 : ((assoc_type == kSmallEdgeToward) || (assoc_type == kSmallEdgeAway)) ? lidar_weight_*kSmallEdgeResidualWeight
                 : lidar_weight_;
+        // The previous scan's point-to-point residuals to the local map
+        if(isPointToPointType(assoc_type) && (data_associations[i].pc_id != (int)sparse_pts.size() - 1))
+        {
+            weight *= kPreviousScanToMapWeight;
+        }
         if(lidar_residuals != nullptr)
         {
             const size_t id = lidar_residuals->addResidual(data_associations[i], pts, sparse_pts, weight, imu_time_offset_, state_calib_);
@@ -1585,78 +1412,6 @@ std::vector<Pointd> LidarOdometry::undistortPointFeatures(const std::vector<Poin
 }
 
 
-void LidarOdometry::dumpFeatures(const std::vector<std::shared_ptr<std::vector<Pointd> > >& features,
-        const std::vector<std::shared_ptr<std::vector<Pointd> > >& sparse_features,
-        const std::vector<DataAssociation>& associations, const int64_t t0, const int64_t t1, const bool first)
-{
-    if(!feature_dump_.is_open())
-    {
-        feature_dump_.open(params_.feature_dump_path, std::ios::out | std::ios::binary | std::ios::trunc);
-    }
-    auto put = [&](const auto& v) { feature_dump_.write(reinterpret_cast<const char*>(&v), sizeof(v)); };
-    // The raw point-to-point features of a scan (the first scan's too, at the first window)
-    auto dumpScan = [&](const std::vector<Pointd>& pts, const int64_t t_scan) {
-        std::vector<const Pointd*> sel;
-        for(const auto& p : pts)
-        {
-            if(isPointToPointType(p.type))
-            {
-                sel.push_back(&p);
-            }
-        }
-        put('F'); put(t_scan); put((int32_t)sel.size());
-        for(const Pointd* p : sel)
-        {
-            put((int64_t)p->t); put((int32_t)p->channel); put((int32_t)p->type);
-            put((float)p->i); put((float)p->x); put((float)p->y); put((float)p->z);
-        }
-    };
-    pc_mutex_.lock();
-    const std::shared_ptr<std::vector<Pointd> > raw0 = pc_chunk_features_.at(0);
-    const std::shared_ptr<std::vector<Pointd> > raw1 = pc_chunk_features_.at(1);
-    pc_mutex_.unlock();
-    if(first)
-    {
-        dumpScan(*raw0, t0);
-    }
-    dumpScan(*raw1, t1);
-    // The associations, the points by their origin
-    auto origin = [&](const int pc, const int id) -> std::pair<int64_t, int> {
-        if((pc == 0) && kPointFeaturesLocalMap && (target_origin_.size() == features[0]->size()))
-        {
-            return target_origin_[id];
-        }
-        const Pointd& p = features[pc]->at(id);
-        return {p.t, p.channel};
-    };
-    int32_t n_geometric = 0;
-    std::vector<const DataAssociation*> p2p;
-    for(const auto& a : associations)
-    {
-        if(isPointToPointType(a.type))
-        {
-            p2p.push_back(&a);
-        }
-        else
-        {
-            ++n_geometric;
-        }
-    }
-    put('A'); put(t0); put(t1); put(n_geometric); put((int32_t)p2p.size());
-    for(const DataAssociation* a : p2p)
-    {
-        const Pointd& src = sparse_features[a->pc_id]->at(a->feature_id);
-        put((int32_t)a->type); put((int64_t)src.t); put((int32_t)src.channel); put((int32_t)a->target_ids.size());
-        for(const auto& [pc, id] : a->target_ids)
-        {
-            const auto o = origin(pc, id);
-            put((int64_t)o.first); put((int32_t)o.second);
-        }
-    }
-    feature_dump_.flush();
-}
-
-
 std::shared_ptr<std::vector<Pointd> > LidarOdometry::targetsWithLocalMap(const std::shared_ptr<std::vector<Pointd> >& chunk, const State& state, const int64_t t0)
 {
     if(local_map_t_ != t0)
@@ -1665,6 +1420,13 @@ std::shared_ptr<std::vector<Pointd> > LidarOdometry::targetsWithLocalMap(const s
         local_map_.clear();
         local_map_.push_back({t0, undistortPointFeatures(*chunk, state)});
         local_map_t_ = t0;
+        // The line voxel map starts again in the frame of this map
+        line_voxels_.clear();
+        R_wm_ = Mat3::Identity();
+        p_wm_ = Vec3::Zero();
+        std::vector<std::pair<int, GridIndex> > changed;
+        lineVoxelChange(local_map_.back(), 1, changed);
+        lineVoxelClassify(changed);
     }
     auto targets = std::make_shared<std::vector<Pointd> >();
     size_t nb_map = 0;
@@ -1683,95 +1445,140 @@ std::shared_ptr<std::vector<Pointd> > LidarOdometry::targetsWithLocalMap(const s
         node_->publishLocalMap(t0, map_pts);
     }
     targets->reserve(chunk->size() + nb_map);
-    target_origin_.clear();
+    target_is_previous_scan_.clear();
+    target_is_map_.clear();
     for(const auto& p : *chunk)
     {
         if(!isPointToPointType(p.type))
         {
             targets->push_back(p);
-            target_origin_.push_back({p.t, p.channel});
+            target_is_previous_scan_.push_back(0);
+            target_is_map_.push_back(0);
         }
     }
     // The map points at t0, where the state is the identity: lidar frame p_L = R_calib^T (p_I - t_calib)
     Mat3 R_calib;
     ceres::QuaternionToRotation<double>(state_calib_.data(), ceres::ColumnMajorAdapter3x3(R_calib.data()));
     const Vec3 t_calib = state_calib_.segment<3>(4);
-    if(kLocalMapMerge == 0)
+    for(const auto& scan : local_map_)
     {
-        for(const auto& scan : local_map_)
+        for(const auto& p : scan.pts)
         {
-            for(const auto& p : scan.pts)
-            {
-                targets->push_back(Pointd(Vec3(R_calib.transpose()*(p.vec3() - t_calib)), t0, p.i, p.channel, p.type));
-                target_origin_.push_back({p.t, p.channel});
-            }
-        }
-    }
-    else
-    {
-        // One target per group of observations within kLocalMapMergeRadius of the group's seed, per type: the
-        // seed (the newest or the oldest observation) or the group's centroid
-        struct Group { Vec3 seed; Vec3 sum; int n; const Pointd* newest; };
-        std::vector<Group> groups;
-        ankerl::unordered_dense::map<GridIndex, std::vector<int> > grid;
-        const double r = kLocalMapMergeRadius;
-        const double r2 = r*r;
-        auto key = [&](const Vec3& v) { return GridIndex((int)std::floor(v[0]/r), (int)std::floor(v[1]/r), (int)std::floor(v[2]/r)); };
-        // The order the observations are taken in: the newest scans first (1, 2) or the oldest first (3); the first
-        // observation of a group is its seed and the one kept
-        std::vector<const LocalMapScan*> order;
-        for(const auto& scan : local_map_)
-        {
-            order.push_back(&scan);
-        }
-        if(kLocalMapMerge != 3)
-        {
-            std::reverse(order.begin(), order.end());
-        }
-        for(const LocalMapScan* scan_ptr : order)
-        {
-            for(const auto& p : scan_ptr->pts)
-            {
-                const Vec3 v = p.vec3();
-                const GridIndex k = key(v);
-                int found = -1;
-                for(int dx = -1; (dx <= 1) && (found < 0); ++dx)
-                    for(int dy = -1; (dy <= 1) && (found < 0); ++dy)
-                        for(int dz = -1; (dz <= 1) && (found < 0); ++dz)
-                        {
-                            const auto g = grid.find(GridIndex(std::get<0>(k) + dx, std::get<1>(k) + dy, std::get<2>(k) + dz));
-                            if(g == grid.end())
-                                continue;
-                            for(const int id : g->second)
-                            {
-                                if((groups[id].newest->type == p.type) && ((groups[id].seed - v).squaredNorm() <= r2))
-                                {
-                                    found = id;
-                                    break;
-                                }
-                            }
-                        }
-                if(found < 0)
-                {
-                    grid[k].push_back((int)groups.size());
-                    groups.push_back({v, v, 1, &p});
-                }
-                else
-                {
-                    groups[found].sum += v;
-                    groups[found].n += 1;
-                }
-            }
-        }
-        for(const auto& g : groups)
-        {
-            const Vec3 v = (kLocalMapMerge == 2) ? Vec3(g.sum/g.n) : g.seed;
-            const Pointd& p = *g.newest;
-            targets->push_back(Pointd(Vec3(R_calib.transpose()*(v - t_calib)), t0, p.i, p.channel, p.type));
-            target_origin_.push_back({p.t, p.channel});
+            targets->push_back(Pointd(Vec3(R_calib.transpose()*(p.vec3() - t_calib)), t0, p.i, p.channel, p.type));
+            target_is_previous_scan_.push_back(scan.t == t0);
+            target_is_map_.push_back(1);
         }
     }
     return targets;
+}
+
+
+GridIndex LidarOdometry::lineVoxelKey(const Vec3& w) const
+{
+    return GridIndex((int)std::floor(w[0]/kLineVoxelSize), (int)std::floor(w[1]/kLineVoxelSize), (int)std::floor(w[2]/kLineVoxelSize));
+}
+
+
+void LidarOdometry::lineVoxelChange(LocalMapScan& scan, const int sign, std::vector<std::pair<int, GridIndex> >& changed)
+{
+    if(sign > 0)
+    {
+        scan.world.resize(scan.pts.size());
+        for(size_t j = 0; j < scan.pts.size(); ++j)
+        {
+            scan.world[j] = R_wm_*scan.pts[j].vec3() + p_wm_;
+        }
+    }
+    for(size_t j = 0; j < scan.pts.size() && j < scan.world.size(); ++j)
+    {
+        auto& voxels = line_voxels_[scan.pts[j].type];
+        const Vec3& w = scan.world[j];
+        const GridIndex k = lineVoxelKey(w);
+        auto it = voxels.find(k);
+        if(it == voxels.end())
+        {
+            if(sign < 0)
+                continue;
+            it = voxels.emplace(k, LineVoxel()).first;
+        }
+        LineVoxel& v = it->second;
+        v.n += sign;
+        v.sum += (double)sign*w;
+        v.outer += (double)sign*w*w.transpose();
+        changed.push_back({scan.pts[j].type, k});
+        if(v.n <= 0)
+        {
+            voxels.erase(it);
+        }
+    }
+}
+
+
+void LidarOdometry::lineVoxelClassify(const std::vector<std::pair<int, GridIndex> >& changed)
+{
+    const int reach = (int)std::ceil(kLineNeighbourRadius/kLineVoxelSize);
+    const double r2 = kLineNeighbourRadius*kLineNeighbourRadius;
+    std::set<std::pair<int, GridIndex> > changed_set(changed.begin(), changed.end());
+    std::map<int, ankerl::unordered_dense::set<GridIndex> > dirty;
+    for(const auto& [type, k] : changed_set)
+    {
+        auto& d = dirty[type];
+        for(int dx = -reach; dx <= reach; ++dx)
+            for(int dy = -reach; dy <= reach; ++dy)
+                for(int dz = -reach; dz <= reach; ++dz)
+                    d.insert(GridIndex(std::get<0>(k) + dx, std::get<1>(k) + dy, std::get<2>(k) + dz));
+    }
+    for(const auto& [type, keys] : dirty)
+    {
+        auto& voxels = line_voxels_[type];
+        for(const GridIndex& k : keys)
+        {
+            auto it = voxels.find(k);
+            if(it == voxels.end())
+                continue;
+            LineVoxel& v = it->second;
+            const Vec3 c = v.sum/(double)v.n;
+            int n = 0;
+            Vec3 sum = Vec3::Zero();
+            Mat3 outer = Mat3::Zero();
+            for(int dx = -reach; dx <= reach; ++dx)
+                for(int dy = -reach; dy <= reach; ++dy)
+                    for(int dz = -reach; dz <= reach; ++dz)
+                    {
+                        const auto jt = voxels.find(GridIndex(std::get<0>(k) + dx, std::get<1>(k) + dy, std::get<2>(k) + dz));
+                        if(jt == voxels.end())
+                            continue;
+                        const LineVoxel& u = jt->second;
+                        if((u.sum/(double)u.n - c).squaredNorm() > r2)
+                            continue;
+                        n += u.n;
+                        sum += u.sum;
+                        outer += u.outer;
+                    }
+            v.line = false;
+            if(n < kLineMinNeighbours)
+                continue;
+            const Vec3 mean = sum/(double)n;
+            const Mat3 cov = outer/(double)n - mean*mean.transpose();
+            const Eigen::SelfAdjointEigenSolver<Mat3> eig(cov);
+            const Vec3 l = eig.eigenvalues();       // ascending
+            if(l[2] >= kLineEigenRatio*std::max(l[1], 1e-12))
+            {
+                v.line = true;
+                v.dir = eig.eigenvectors().col(2);
+            }
+        }
+    }
+}
+
+
+const LidarOdometry::LineVoxel* LidarOdometry::lineVoxelAt(const int type, const Vec3& p_map) const
+{
+    const auto t = line_voxels_.find(type);
+    if(t == line_voxels_.end())
+        return nullptr;
+    const auto it = t->second.find(lineVoxelKey(R_wm_*p_map + p_wm_));
+    return (it == t->second.end()) ? nullptr : &it->second;
 }
 
 
@@ -1779,13 +1586,20 @@ void LidarOdometry::updateLocalMap(const State& state, const std::vector<Pointd>
 {
     // The newest scan in the frame at t0, then everything in the frame at t1: p' = R^T (p - pos)
     local_map_.push_back({t1, undistortPointFeatures(chunk, state)});
+    std::vector<std::pair<int, GridIndex> > changed;
+    lineVoxelChange(local_map_.back(), 1, changed);
     auto [pos, rot] = state.query(nanosToImuTime(t1), state_blocks_[0], state_blocks_[1], state_blocks_[2], state_blocks_[3]);
     const Mat3 R_t = ugpm::expMap(rot).transpose();
     const int64_t duration = (int64_t)(kLocalMapDuration*1e9);
     while(!local_map_.empty() && (t1 - local_map_.front().t >= duration))
     {
+        lineVoxelChange(local_map_.front(), -1, changed);
         local_map_.pop_front();
     }
+    // The map's frame moves to t1: p_old = R_t^T p' + pos
+    p_wm_ = p_wm_ + R_wm_*pos;
+    R_wm_ = R_wm_*R_t.transpose();
+    lineVoxelClassify(changed);
     for(auto& scan : local_map_)
     {
         for(auto& p : scan.pts)
@@ -1807,18 +1621,36 @@ void LidarOdometry::prepareNextState(const State& state)
     Mat3 R = ugpm::expMap(next_rot);
 
     // This window's velocity at the next window's start, in the frame there (the body frame at that time, as
-    // the next window's velocity is): the next window's prior (velocity_prior_std). Computed before the
+    // the next window's velocity is): the next window's prior (kWeakVelocityPriorStd). Computed before the
     // biases are updated below, with the ones this window was solved with
-    const Vec3 next_vel = (params_.mode == LidarOdometryMode::NO_IMU)
-        ? Vec3(R.transpose()*state_blocks_[3])
-        : state.queryTwist(nanosToImuTime(next_query_time), state_blocks_[0], state_blocks_[1], state_blocks_[2], state_blocks_[3]).first;
-    if(params_.velocity_prior_std > 0.0)
+    const auto next_twist = state.queryTwist(nanosToImuTime(next_query_time), state_blocks_[0], state_blocks_[1], state_blocks_[2], state_blocks_[3]);
+    const Vec3 next_vel = (window_mode_ == LidarOdometryMode::NO_IMU) ? Vec3(R.transpose()*state_blocks_[3]) : next_twist.first;
+    next_ang_vel_ = next_twist.second;
+    if(params_.use_advanced_features)
     {
         velocity_prior_ = next_vel;
         has_velocity_prior_ = true;
     }
 
-    if(params_.mode != LidarOdometryMode::NO_IMU)
+    if((params_.mode != LidarOdometryMode::NO_IMU) && (window_mode_ != LidarOdometryMode::IMU))
+    {
+        // A degraded window (see kSaturationRun): no bias filter update; the next window starts from the filtered
+        // biases (the gyroscope bias block held the angular velocity in NO_IMU), gravity and velocity moved to its frame
+        const Vec3 acc0 = (bias_count_ >= kBiasInitCount) ? acc_bias_filt_ : ((bias_count_ > 0) ? Vec3(acc_bias_sum_/bias_count_) : Vec3::Zero());
+        const Vec3 gyr0 = (bias_count_ >= kBiasInitCount) ? gyr_bias_filt_ : ((bias_count_ > 0) ? Vec3(gyr_bias_sum_/bias_count_) : Vec3::Zero());
+        state_blocks_[0] = acc0;
+        state_blocks_[1] = gyr0;
+        state_blocks_[2] = R.transpose()*state_blocks_[2];
+        state_blocks_[3] = (window_mode_ == LidarOdometryMode::NO_IMU) ? Vec3(R.transpose()*state_blocks_[3]) : next_vel;
+        last_bias_time_ = next_query_time;
+        mutex_.lock();
+        int64_t margin = (int64_t)(scan_time_sum_ / (2*scan_count_));
+        mutex_.unlock();
+        imu_mutex_.lock();
+        imu_data_ = imu_data_.get(nanosToImuTime(pc_chunks_t_.at(0) - margin), std::numeric_limits<double>::max());
+        imu_mutex_.unlock();
+    }
+    else if(params_.mode != LidarOdometryMode::NO_IMU)
     {
 
 
@@ -1852,13 +1684,13 @@ void LidarOdometry::prepareNextState(const State& state)
             const double alpha = dt / (kBiasTimeConstant + dt);
             const Vec3 acc_diff = state_blocks_[0] - acc_bias_filt_;
             const Vec3 gyr_diff = state_blocks_[1] - gyr_bias_filt_;
-            // Outlier rejection (gyro only, kGyrBiasOutlierRejection): ignore the estimate if any component is further than
-            // 3 std from the filter output
-            const bool gyr_outlier = kGyrBiasOutlierRejection && ((gyr_diff.array().abs()) > 3.0 * gyr_bias_var_.array().sqrt()).any();
+            // A window solved again with the gyroscope bias prior, or with its gyroscope bias held, does not update the
+            // gyroscope bias filter
+            const bool gyr_frozen = gyr_prior_active_ || gyr_locked_;
             // Exponentially weighted variance, using the deviation from the previous filtered value
             acc_bias_var_ = (1.0 - alpha) * (acc_bias_var_ + alpha * acc_diff.cwiseProduct(acc_diff));
             acc_bias_filt_ += alpha * acc_diff;
-            if(!gyr_outlier)
+            if(!gyr_frozen)
             {
                 gyr_bias_var_ = (1.0 - alpha) * (gyr_bias_var_ + alpha * gyr_diff.cwiseProduct(gyr_diff));
                 gyr_bias_filt_ += alpha * gyr_diff;
@@ -1871,7 +1703,7 @@ void LidarOdometry::prepareNextState(const State& state)
         if(params_.mode == LidarOdometryMode::IMU)
         {
             state_blocks_[2] = R.transpose()*state_blocks_[2];
-            state_blocks_[3] = kPropagateVelocityGuess ? next_vel : Vec3(R.transpose()*state_blocks_[3]);
+            state_blocks_[3] = R.transpose()*state_blocks_[3];
         }
 
         mutex_.lock();
@@ -1897,18 +1729,6 @@ void LidarOdometry::prepareNextState(const State& state)
 
 }
 
-
-void LidarOdometry::updateCurrentPose(const int64_t t0, const int64_t t1)
-{
-    auto [pos_t0, rot_t0] = prev_state_.query(nanosToImuTime(t0), prev_state_blocks_[0], prev_state_blocks_[1], prev_state_blocks_[2], prev_state_blocks_[3]);
-    auto [pos_t1, rot_t1] = prev_state_.query(nanosToImuTime(t1), prev_state_blocks_[0], prev_state_blocks_[1], prev_state_blocks_[2], prev_state_blocks_[3]);
-    auto [inv_pos_t0, inv_rot_t0] = invertTransform(pos_t0, rot_t0);
-    auto [increment_pos, increment_rot] = combineTransforms(inv_pos_t0, inv_rot_t0, pos_t1, rot_t1);
-    current_pose_mutex_.lock();
-    std::tie(current_pos_, current_rot_) = combineTransforms(current_pos_, current_rot_, increment_pos, increment_rot);
-    current_time_ = t1;
-    current_pose_mutex_.unlock();
-}
 
 void LidarOdometry::publishResults(const State& state, const std::vector<Pointd>& observability_pts)
 {
@@ -1954,22 +1774,7 @@ void LidarOdometry::publishResults(const State& state, const std::vector<Pointd>
         std::thread dense_correction_thread(&LidarOdometry::correctAndPublishPc, this, pc_chunks_,pc_chunks_t_, state, state_blocks_, state_calib_, true, std::vector<Pointd>());
         dense_correction_thread.detach();
     }
-    // The intensity features of the published chunk without an association are left out (they stay
-    // targets for the next scan)
-    std::vector<std::shared_ptr<std::vector<Pointd> > > to_publish = pc_chunk_features_;
-    if(kIntensityAdaptiveDetection && params_.use_intensity && (to_publish.size() > 1))
-    {
-        auto filtered = std::make_shared<std::vector<Pointd> >();
-        filtered->reserve(to_publish[1]->size());
-        for(const auto& p : *to_publish[1])
-        {
-            if((p.type != kIntensityFeature) || (associated_intensity_.count({p.t, p.channel}) > 0))
-            {
-                filtered->push_back(p);
-            }
-        }
-        to_publish[1] = filtered;
-    }
+    const std::vector<std::shared_ptr<std::vector<Pointd> > > to_publish = pc_chunk_features_;
     if(synchronous_publish_)
     {
         // Outside of pc_mutex_ (correctAndPublishPc does not need it: it got copies of the chunks)
@@ -1980,16 +1785,13 @@ void LidarOdometry::publishResults(const State& state, const std::vector<Pointd>
     }
     else
     {
-        std::thread correction_thread(&LidarOdometry::correctAndPublishPc, this, to_publish, pc_chunks_t_, state, state_blocks_, state_calib_, false, observability_pts);
+        std::thread correction_thread(&LidarOdometry::correctAndPublishPc, this, to_publish, pc_chunks_t_, state, state_blocks_, state_calib_, false,
+                observability_pts);
         correction_thread.detach();
     }
 
 
     pc_mutex_.unlock();
-
-    prev_state_ = state;
-    prev_state_blocks_ = state_blocks_;
-    prev_state_calib_ = state_calib_;
 
 }
 
@@ -2018,7 +1820,10 @@ void LidarOdometry::correctAndPublishPc(
     }
     
 
-    auto [pos_t1, rot_t1] = state.query(nanosToImuTime(pc_chunks_t.at(1)), state_blocks[0], state_blocks[1], state_blocks[2], state_blocks[3]);
+    // The chunk published and the frame it is expressed in: the newest scan at t1
+    const int chunk_id = 1;
+    const int64_t anchor_t = pc_chunks_t.at(chunk_id);
+    auto [pos_t1, rot_t1] = state.query(nanosToImuTime(anchor_t), state_blocks[0], state_blocks[1], state_blocks[2], state_blocks[3]);
 
     auto [inv_pos_t1, inv_rot_t1] = invertTransform(pos_t1, rot_t1);
 
@@ -2032,9 +1837,8 @@ void LidarOdometry::correctAndPublishPc(
 
     // Correct the points of chuncks 1 and 2 and publish them
     std::vector<Pointd> pc_corrected;
-    pc_corrected.reserve(pts.at(1)->size());
-    int nb_to_run = 2;
-    for(int i = 1; i < nb_to_run; ++i)
+    pc_corrected.reserve(pts.at(chunk_id)->size());
+    for(int i = chunk_id; i < chunk_id + 1; ++i)
     {
         std::vector<double> chunk_t;
         chunk_t.reserve(pts.at(i)->size());
@@ -2046,6 +1850,11 @@ void LidarOdometry::correctAndPublishPc(
 
         for(size_t j = 0; j < pts.at(i)->size(); ++j)
         {
+            // The edge features of use_advanced_features with planar_only are the odometry's only: not published
+            if(!dense && params_.planar_only && params_.use_advanced_features && ((pts.at(i)->at(j).type == 2) || (pts.at(i)->at(j).type == 3)))
+            {
+                continue;
+            }
             // The point in the frame at t1, R_inv_t1 * (R_j * (R_calib * p_L + t_calib) + pos_j) +
             // inv_pos_t1: the three transforms applied in turn. Composing them as angle-axis vectors
             // instead cost six conversions to and from rotation matrices per point, two of them of
@@ -2073,16 +1882,8 @@ void LidarOdometry::correctAndPublishPc(
         std::sort(pc_corrected.begin(), pc_corrected.end(), [](const Pointd& a, const Pointd& b) {
             return a.t < b.t;
         });
-        if(params_.use_intensity && (params_.intensity_min_consecutive_scans > 1))
-        {
-            // The frame at t0 (the previous scan's) in the frame at t1, from the optimised state
-            auto [pos_t0, rot_t0] = state.query(nanosToImuTime(pc_chunks_t.at(0)), state_blocks[0], state_blocks[1], state_blocks[2], state_blocks[3]);
-            const Mat3 rel_rot = R_inv_t1*expMap(rot_t0);
-            const Vec3 rel_pos = R_inv_t1*pos_t0 + inv_pos_t1;
-            filterIntensityRuns(pc_corrected, pc_chunks_t.at(0), pc_chunks_t.at(1), rel_rot, rel_pos);
-        }
         pc_corrected.insert(pc_corrected.end(), extra_pts.begin(), extra_pts.end());
-        if(node_ != nullptr) node_->publishPc(pc_chunks_t.at(1), pc_corrected);
+        if(node_ != nullptr) node_->publishPc(anchor_t, pc_corrected);
     }
 
 }

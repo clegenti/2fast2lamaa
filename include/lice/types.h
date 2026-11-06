@@ -32,6 +32,9 @@ inline bool isPointToPointType(const int type)
 // (the share of the scan's geometric information along it, 1/3 when isotropic), channel its rank (0: the
 // weakest). gp_map takes them out of the scan before anything else and weights its registration with them
 const int kObservabilityInfo = 10;
+// The kObservabilityInfo point of this channel carries no direction but a flag: 1 when gp_map is to register with the
+// point features of the scan (the lidar odometry's weak observability, see kWeakObsEnter), 0 otherwise
+const int kObservabilityFlagChannel = 3;
 
 
 
