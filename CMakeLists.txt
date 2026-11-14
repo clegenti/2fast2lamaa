@@ -70,6 +70,26 @@ target_include_directories(lice
     $<INSTALL_INTERFACE:include>
 )
 
+# Wheel encoder + gyroscope odometry, and its slip-aware window (kept out of lice: only the
+# wheel-gyro executables use it)
+add_library(wheel_gyro STATIC
+  src/lib/wheel_gyro_odometry.cpp
+  src/lib/wheel_gyro_slip_window.cpp
+)
+
+target_link_libraries(wheel_gyro
+  PUBLIC
+    Eigen3::Eigen
+    Ceres::ceres
+)
+
+target_include_directories(wheel_gyro
+  PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/external_lib>
+    $<INSTALL_INTERFACE:include>
+)
+
 add_executable(lidar_scan_odometry src/lidar_odometry_node.cpp)
 add_executable(gp_map src/gp_map_node.cpp)
 
@@ -80,6 +100,9 @@ add_executable(lidar_2d_conversion src/2d_lidar_conversion_node.cpp)
 add_executable(pose_graph src/pose_graph_node.cpp)
 
 add_executable(wheel_gyro_odometry src/wheel_gyro_odometry_node.cpp)
+
+# Offline run of the wheel-gyro odometry from the bags (no ROS node)
+add_executable(wheel_gyro_offline src/tools/wheel_gyro_offline.cpp)
 
 rosidl_get_typesupport_target(cpp_typesupport_target ${PROJECT_NAME} "rosidl_typesupport_cpp")
 
@@ -138,6 +161,7 @@ target_link_libraries(lidar_2d_conversion
 
 target_link_libraries(wheel_gyro_odometry
   lice
+  wheel_gyro
   rclcpp::rclcpp
   ${sensor_msgs_TARGETS}
   ${nav_msgs_TARGETS}
@@ -146,6 +170,13 @@ target_link_libraries(wheel_gyro_odometry
   tf2_ros::tf2_ros
 )
 
+
+target_link_libraries(wheel_gyro_offline
+  wheel_gyro
+  rclcpp::rclcpp
+  rosbag2_cpp::rosbag2_cpp
+  ${sensor_msgs_TARGETS}
+)
 
 ament_export_dependencies(rosidl_default_runtime)
 
@@ -163,8 +194,8 @@ install(
     )
 
 install(TARGETS
-  lice
-  lidar_scan_odometry gp_map map_cleaner lidar_2d_conversion pose_graph wheel_gyro_odometry
+  lice wheel_gyro
+  lidar_scan_odometry gp_map map_cleaner lidar_2d_conversion pose_graph wheel_gyro_odometry wheel_gyro_offline
   DESTINATION lib/${PROJECT_NAME})
 
 

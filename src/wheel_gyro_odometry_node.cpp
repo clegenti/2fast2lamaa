@@ -3,6 +3,7 @@
 #include "lice/types.h"
 #include "lice/math_utils.h"
 #include "lice/lidar_feature_extraction.h"
+#include "lice/wheel_gyro_odometry.h"
 
 #include <memory>
 #include <thread>
@@ -13,6 +14,7 @@
 #include <algorithm>
 #include <limits>
 #include <cmath>
+#include <fstream>
 
 #include "sensor_msgs/msg/point_cloud2.hpp"
 #include "sensor_msgs/msg/imu.hpp"
@@ -26,20 +28,6 @@
 const int64_t kNanoToSec = 1000000000;
 
 
-// One wheel encoder reading (the count is unwrapped, thus it is not an integer anymore)
-struct EncoderSample
-{
-    int64_t t = 0;
-    double count = 0.0;
-};
-
-// One gyroscope reading (angular velocity in the IMU frame, without any bias correction)
-struct GyrSample
-{
-    int64_t t = 0;
-    Vec3 ang_vel = Vec3::Zero();
-};
-
 // One odometry output (pose of the IMU in the odom frame), used to interpolate the
 // sensor pose at the timestamp of each individual lidar point
 struct OdomSample
@@ -49,53 +37,6 @@ struct OdomSample
     Mat3 rot = Mat3::Identity();
 };
 
-
-// Get the first timestamp of the buffer that is strictly after the given one
-// (returns the max int64_t if there is none)
-template <typename T>
-inline int64_t nextTimeAfter(const std::deque<T>& data, const int64_t t)
-{
-    auto it = std::upper_bound(data.begin(), data.end(), t,
-            [](const int64_t& a, const T& b){ return a < b.t; });
-    if(it == data.end())
-    {
-        return std::numeric_limits<int64_t>::max();
-    }
-    return it->t;
-}
-
-// Linearly interpolate the value of a time-sorted buffer at the given timestamp.
-// Returns false if the timestamp is not covered by the buffer.
-template <typename T, typename V, typename ValueFn>
-inline bool interpolateSamples(const std::deque<T>& data, const int64_t t, ValueFn value_fn, V& output)
-{
-    if(data.size() < 2)
-    {
-        return false;
-    }
-    if((t < data.front().t) || (t > data.back().t))
-    {
-        return false;
-    }
-    auto it = std::lower_bound(data.begin(), data.end(), t,
-            [](const T& a, const int64_t& b){ return a.t < b; });
-    if(it->t == t)
-    {
-        output = value_fn(*it);
-        return true;
-    }
-    // The range check above guarantees that `it` is neither the first nor the past-the-end iterator
-    const T& s1 = *it;
-    const T& s0 = *(it - 1);
-    const double dt = (double)(s1.t - s0.t);
-    if(dt <= 0.0)
-    {
-        return false;
-    }
-    const double alpha = (double)(t - s0.t) / dt;
-    output = value_fn(s0) + alpha * (value_fn(s1) - value_fn(s0));
-    return true;
-}
 
 // Linearly interpolate a pose in a time-sorted vector of odometry outputs (slerp for the rotation)
 inline bool interpolateOdom(const std::vector<OdomSample>& data, const int64_t t, Vec3& pos, Mat3& rot)
@@ -138,9 +79,11 @@ class WheelGyroOdometryNode : public rclcpp::Node
         {
             RCLCPP_INFO(this->get_logger(), "Starting wheel_gyro_odometry node");
 
+            WheelGyroOdometryParams params;
+
             // Wheel encoder to travelled distance (in meters per encoder count) and encoder wrap-around
-            wheel_scale_ = readRequiredFieldDouble(this, "wheel_scale");
-            encoder_wrap_ = (double)readFieldInt(this, "encoder_wrap_max", 16777216);
+            params.wheel_scale = readRequiredFieldDouble(this, "wheel_scale");
+            params.encoder_wrap = (double)readFieldInt(this, "encoder_wrap_max", 16777216);
 
             // Calibration between the IMU and the lidar (T_imu_lidar, same convention as the
             // calib_* parameters of the lidar_scan_odometry node)
@@ -167,50 +110,111 @@ class WheelGyroOdometryNode : public rclcpp::Node
                 calib_rot << readRequiredFieldDouble(this, "wheel_calib_rx"),
                              readRequiredFieldDouble(this, "wheel_calib_ry"),
                              readRequiredFieldDouble(this, "wheel_calib_rz");
-                T_wheel_imu_ = posRotToTransform(calib_pos, calib_rot);
-                T_imu_wheel_ = T_wheel_imu_.inverse();
+                params.T_wheel_imu = posRotToTransform(calib_pos, calib_rot);
             }
 
             // Initial gyroscope bias in the IMU frame (rad/s)
-            gyr_bias_ << readFieldDouble(this, "gyr_bias_init_x", 0.0),
-                         readFieldDouble(this, "gyr_bias_init_y", 0.0),
-                         readFieldDouble(this, "gyr_bias_init_z", 0.0);
+            params.gyr_bias_init << readFieldDouble(this, "gyr_bias_init_x", 0.0),
+                                    readFieldDouble(this, "gyr_bias_init_y", 0.0),
+                                    readFieldDouble(this, "gyr_bias_init_z", 0.0);
 
             // Online gyroscope bias estimation over the windows where the encoder does not tick.
             // The bias is averaged over `bias_use_time` seconds taken in the middle of a
             // `zero_vel_required_time` seconds long stationary window (the edges of the window are
             // discarded as they are polluted by the start/stop motion). The accumulation window is
-            // capped to `bias_max_use_time` seconds.
-            estimate_gyr_bias_ = readFieldBool(this, "estimate_gyr_bias", true);
-            zero_vel_time_ = readFieldDouble(this, "zero_vel_required_time", 3.0);
-            bias_use_time_ = readFieldDouble(this, "bias_use_time", 2.0);
-            bias_max_time_ = readFieldDouble(this, "bias_max_use_time", 10.0);
-            if(bias_use_time_ > zero_vel_time_)
+            // capped to `bias_max_use_time` seconds. The bias_margin_*, bias_min_use_time,
+            // bias_commit, bias_max_block_dev, bias_max_change and bias_axes parameters extend the
+            // rule (see lice/gyr_bias_stop_rule.h), their defaults keep the rule above.
+            params.bias_rule.enabled = readFieldBool(this, "estimate_gyr_bias", true);
+            params.bias_rule.zero_vel_time = readFieldDouble(this, "zero_vel_required_time", 3.0);
+            params.bias_rule.bias_use_time = readFieldDouble(this, "bias_use_time", 2.0);
+            params.bias_rule.bias_max_time = readFieldDouble(this, "bias_max_use_time", 10.0);
+            if(params.bias_rule.bias_use_time > params.bias_rule.zero_vel_time)
             {
-                RCLCPP_ERROR(this->get_logger(), "bias_use_time (%f) must not be greater than zero_vel_required_time (%f)", bias_use_time_, zero_vel_time_);
+                RCLCPP_ERROR(this->get_logger(), "bias_use_time (%f) must not be greater than zero_vel_required_time (%f)", params.bias_rule.bias_use_time, params.bias_rule.zero_vel_time);
                 throw std::invalid_argument("Invalid parameter");
             }
+            params.bias_rule.margin_start = readFieldDouble(this, "bias_margin_start", -1.0);
+            params.bias_rule.margin_end = readFieldDouble(this, "bias_margin_end", -1.0);
+            params.bias_rule.min_use_time = readFieldDouble(this, "bias_min_use_time", -1.0);
+            params.bias_rule.commit = readFieldBool(this, "bias_commit", false);
+            params.bias_rule.block_time = readFieldDouble(this, "bias_block_time", 0.5);
+            params.bias_rule.max_block_dev = readFieldDouble(this, "bias_max_block_dev", 0.0);
+            params.bias_rule.max_change = readFieldDouble(this, "bias_max_change", 0.0);
+            params.bias_rule.axes = readFieldString(this, "bias_axes", "xyz");
 
             // Rotation increments smaller than that are discarded while the encoder does not tick,
             // this prevents the gyroscope noise from being integrated while standing still
-            zero_vel_rot_thr_ = readFieldDouble(this, "zero_vel_rot_threshold", 1e-3);
+            params.zero_vel_rot_thr = readFieldDouble(this, "zero_vel_rot_threshold", 1e-3);
 
             // Extra rotation of the odom frame around its z axis. It is 0 by default so that the
             // odom frame is the IMU frame at the first integration step, as in the
             // lidar_scan_odometry node. Set it to pi/2 to reproduce the reference python
             // implementation, which started with the wheel frame's y axis (the direction the
             // encoder measures) along the odom frame's x axis.
-            init_yaw_ = readFieldDouble(this, "init_yaw", 0.0);
+            params.init_yaw = readFieldDouble(this, "init_yaw", 0.0);
+
+            // How long the raw encoder/gyroscope readings are kept to integrate the odometry
+            params.sensor_buffer_time = readFieldDouble(this, "sensor_buffer_time", 2.0);
+
+            // Slip-aware window (lice/wheel_gyro_slip_window.h): the accelerometer (the
+            // linear_acceleration of the /imu/gyr messages) fused with the wheel over the LiDAR scan
+            // timestamps, the wheel translation under a robust loss so that the accelerometer takes
+            // over when the wheel slips. The orientation stays the gyroscope's, the outputs (and thus
+            // the undistortion) follow the window's trajectory
+            use_acc_slip_window_ = readFieldBool(this, "use_acc_slip_window", false);
+            acc_in_m_s2_ = readFieldBool(this, "acc_in_m_per_s2", true);
+            params.use_acc_slip_window = use_acc_slip_window_;
+            {
+                WheelGyroSlipWindowOptions& o = params.slip;
+                o.gravity_norm = readFieldDouble(this, "g", 9.81);
+                o.window_duration = readFieldDouble(this, "slip_window_duration", 5.0);
+                o.min_nodes = readFieldInt(this, "slip_min_nodes", 3);
+                o.max_iterations = readFieldInt(this, "slip_max_iterations", 10);
+                o.acc_noise_density = readFieldDouble(this, "slip_acc_noise_density", 0.05);                o.wheel_along_std_abs = readFieldDouble(this, "slip_wheel_along_std_abs", 0.005);
+                o.wheel_along_std_rel = readFieldDouble(this, "slip_wheel_along_std_rel", 0.01);
+                o.nhc_lat_vel_std = readFieldDouble(this, "slip_nhc_lat_vel_std", 0.1);
+                o.nhc_vert_vel_std = readFieldDouble(this, "slip_nhc_vert_vel_std", 0.1);
+                o.wheel_factor = readFieldString(this, "slip_wheel_factor", "axis");
+                o.wheel_loss = readFieldString(this, "slip_wheel_loss", "cauchy");
+                o.wheel_loss_scale = readFieldDouble(this, "slip_wheel_loss_scale", 3.0);
+                o.nhc_loss_scale = readFieldDouble(this, "slip_nhc_loss_scale", 1.0);
+                o.acc_bias_prior_std = readFieldDouble(this, "slip_acc_bias_prior_std", 0.2);
+                o.acc_bias_walk_std = readFieldDouble(this, "slip_acc_bias_walk_std", 1e-3);
+                o.gravity_prior_std = readFieldDouble(this, "slip_gravity_prior_std", 0.1);
+                o.gravity_walk_std = readFieldDouble(this, "slip_gravity_walk_std", 1e-4);
+                o.init_vel_std = readFieldDouble(this, "slip_init_vel_std", 0.5);
+                o.stop_speed_threshold = readFieldDouble(this, "slip_stop_speed_threshold", 0.25);
+                // The window's own gyroscope bias rule: stops longer than 5 s, 1.5 s discarded at
+                // both edges (the motion starts before the first encoder tick)
+                o.bias_rule = params.bias_rule;
+                o.bias_rule.enabled = readFieldBool(this, "slip_estimate_gyr_bias", true);
+                o.bias_rule.margin_start = readFieldDouble(this, "slip_bias_margin_start", 1.5);
+                o.bias_rule.margin_end = readFieldDouble(this, "slip_bias_margin_end", 1.5);
+                o.bias_rule.min_use_time = readFieldDouble(this, "slip_bias_min_use_time", 2.0);
+                o.bias_rule.axes = readFieldString(this, "slip_bias_axes", "xyz");
+            }
+
+            odometry_ = std::make_unique<WheelGyroOdometry>(params);
+            odometry_->on_odom = [this](const WheelGyroOdometry::Output& out){ this->pushOdom(out); };
+            if(use_acc_slip_window_)
+            {
+                const std::string slip_log = readFieldString(this, "slip_log_path", "");
+                if(!slip_log.empty())
+                {
+                    odometry_->slipWindow()->diag_log.open(slip_log);
+                    odometry_->slipWindow()->diag_log << WheelGyroSlipWindow::kDiagHeader << ",nodes,solve_ms,iterations\n";
+                }
+                RCLCPP_INFO(this->get_logger(), "Slip-aware window on (%.1f s, %s loss %.2f)", params.slip.window_duration, params.slip.wheel_loss.c_str(), params.slip.wheel_loss_scale);
+            }
 
             undistort_pc_ = readFieldBool(this, "undistort_pc", true);
             time_field_multiplier_ = readFieldDouble(this, "point_time_multiplier", 1e-9);
             absolute_time_ = readFieldBool(this, "absolute_time", false);
             publish_tf_ = readFieldBool(this, "publish_tf", true);
 
-            // How long the odometry output is kept to undistort the point clouds, and how long the
-            // raw encoder/gyroscope readings are kept to integrate the odometry
+            // How long the odometry output is kept to undistort the point clouds
             odom_buffer_time_ = readFieldDouble(this, "odom_buffer_time", 5.0);
-            sensor_buffer_time_ = readFieldDouble(this, "sensor_buffer_time", 2.0);
             max_pc_wait_time_ = readFieldDouble(this, "max_pc_wait_time", 2.0);
 
             // Feature extraction / downsampling of the raw point clouds, applied before the
@@ -286,55 +290,28 @@ class WheelGyroOdometryNode : public rclcpp::Node
             }
 
             const int64_t t = rclcpp::Time(msg->header.stamp).nanoseconds();
-            const double raw_count = msg->position[0];
-
             std::lock_guard<std::mutex> lock(data_mutex_);
-
-            // The unwrapping state is only updated for the readings that are actually used
-            if(!encoder_samples_.empty() && (t <= encoder_samples_.back().t))
+            if(!odometry_->addEncoder(t, msg->position[0]))
             {
                 RCLCPP_WARN(this->get_logger(), "Encoder reading with a non-increasing timestamp, ignoring it");
-                return;
             }
-
-            if(encoder_samples_.empty() && !has_encoder_)
-            {
-                has_encoder_ = true;
-                last_raw_count_ = raw_count;
-                unwrapped_count_ = raw_count;
-            }
-            else
-            {
-                // Unwrap the encoder count (the encoder counter rolls over at `encoder_wrap_max`)
-                double diff = raw_count - last_raw_count_;
-                if(std::abs(diff) > (0.5*encoder_wrap_))
-                {
-                    diff -= std::copysign(encoder_wrap_, diff);
-                }
-                unwrapped_count_ += diff;
-                last_raw_count_ = raw_count;
-            }
-
-            encoder_samples_.push_back({t, unwrapped_count_});
-            this->integrateOdometry();
         }
 
         void gyrCallback(const sensor_msgs::msg::Imu::SharedPtr msg)
         {
             const int64_t t = rclcpp::Time(msg->header.stamp).nanoseconds();
-
-            std::lock_guard<std::mutex> lock(data_mutex_);
-            if(!gyr_samples_.empty() && (t <= gyr_samples_.back().t))
+            const Vec3 gyr(msg->angular_velocity.x, msg->angular_velocity.y, msg->angular_velocity.z);
+            Vec3 acc(msg->linear_acceleration.x, msg->linear_acceleration.y, msg->linear_acceleration.z);
+            if(!acc_in_m_s2_)
             {
-                RCLCPP_WARN(this->get_logger(), "Gyroscope reading with a non-increasing timestamp, ignoring it");
-                return;
+                acc *= 9.81;
             }
 
-            GyrSample sample;
-            sample.t = t;
-            sample.ang_vel << msg->angular_velocity.x, msg->angular_velocity.y, msg->angular_velocity.z;
-            gyr_samples_.push_back(sample);
-            this->integrateOdometry();
+            std::lock_guard<std::mutex> lock(data_mutex_);
+            if(!odometry_->addImu(t, gyr, acc))
+            {
+                RCLCPP_WARN(this->get_logger(), "Gyroscope reading with a non-increasing timestamp, ignoring it");
+            }
         }
 
         void odomMapCorrectionCallback(const geometry_msgs::msg::TransformStamped::SharedPtr msg)
@@ -347,6 +324,13 @@ class WheelGyroOdometryNode : public rclcpp::Node
 
         void pcCallback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr& msg)
         {
+            if(use_acc_slip_window_)
+            {
+                // The scan timestamps are the nodes of the slip window
+                std::lock_guard<std::mutex> lock(data_mutex_);
+                odometry_->addLidarTime(rclcpp::Time(msg->header.stamp).nanoseconds());
+            }
+
             if(!undistort_pc_)
             {
                 // Raw relay, neither undistortion nor feature extraction is applied
@@ -361,163 +345,19 @@ class WheelGyroOdometryNode : public rclcpp::Node
             pc_cv_.notify_one();
         }
 
-        // Integrate the wheel encoder and the gyroscope up to the last timestamp both sensors cover.
-        // The two sensors are not assumed to be synchronised: the integration steps through the
-        // union of the two sets of timestamps and interpolates both signals at each step.
-        // The `data_mutex_` must be held by the caller.
-        void integrateOdometry()
+        // Store and publish an odometry output (see WheelGyroOdometry). The `data_mutex_` must be
+        // held by the caller.
+        void pushOdom(const WheelGyroOdometry::Output& out)
         {
-            if((encoder_samples_.size() < 2) || (gyr_samples_.size() < 2))
-            {
-                return;
-            }
-
-            const int64_t t_limit = std::min(encoder_samples_.back().t, gyr_samples_.back().t);
-
-            if(!odom_initialised_)
-            {
-                const int64_t t_start = std::max(encoder_samples_.front().t, gyr_samples_.front().t);
-                if(t_start >= t_limit)
-                {
-                    return;
-                }
-                odom_initialised_ = true;
-                current_time_ = t_start;
-                // The odom frame is the IMU frame at the first integration step, as in the
-                // lidar_scan_odometry node. The state being the pose of the wheel frame, it is
-                // initialised at T_imu_wheel so that the first published IMU pose is the identity.
-                // `init_yaw` rotates the odom frame on top of that.
-                const Mat4 T_odom_wheel_init = posRotToTransform(Vec3::Zero(), Vec3(0.0, 0.0, init_yaw_)) * T_imu_wheel_;
-                pos_ = T_odom_wheel_init.block<3, 1>(0, 3);
-                rot_ = T_odom_wheel_init.block<3, 3>(0, 0);
-                this->pushOdom(current_time_, Vec3::Zero(), Vec3::Zero());
-            }
-
-            while(current_time_ < t_limit)
-            {
-                const int64_t next_time = std::min({nextTimeAfter(encoder_samples_, current_time_),
-                                                    nextTimeAfter(gyr_samples_, current_time_),
-                                                    t_limit});
-                if(next_time <= current_time_)
-                {
-                    break;
-                }
-                const double dt = (double)(next_time - current_time_) / (double)kNanoToSec;
-
-                double count_0 = 0.0;
-                double count_1 = 0.0;
-                Vec3 gyr_0 = Vec3::Zero();
-                Vec3 gyr_1 = Vec3::Zero();
-                auto get_count = [](const EncoderSample& s){ return s.count; };
-                auto get_ang_vel = [](const GyrSample& s){ return s.ang_vel; };
-                if(!interpolateSamples(encoder_samples_, current_time_, get_count, count_0)
-                    || !interpolateSamples(encoder_samples_, next_time, get_count, count_1)
-                    || !interpolateSamples(gyr_samples_, current_time_, get_ang_vel, gyr_0)
-                    || !interpolateSamples(gyr_samples_, next_time, get_ang_vel, gyr_1))
-                {
-                    break;
-                }
-
-                // Mean angular velocity over the step, in the IMU frame then in the wheel frame
-                const Vec3 gyr_raw = 0.5*(gyr_0 + gyr_1);
-                const Vec3 ang_vel_imu = gyr_raw - gyr_bias_;
-                const Vec3 ang_vel_wheel = T_wheel_imu_.block<3, 3>(0, 0) * ang_vel_imu;
-
-                // The encoder measures the travelled distance along the y axis of the wheel frame
-                const double dist = (count_1 - count_0) * wheel_scale_;
-                total_travelled_distance_ += std::abs(dist);
-                Vec3 ang = ang_vel_wheel * dt;
-
-                if(dist == 0.0)
-                {
-                    // The encoder did not tick: the platform is considered stationary
-                    this->updateGyrBias(next_time, gyr_raw);
-                    if(ang.norm() < zero_vel_rot_thr_)
-                    {
-                        ang = Vec3::Zero();
-                    }
-                }
-                else
-                {
-                    bias_window_.clear();
-                }
-
-                // The position is integrated with the orientation at the beginning of the step
-                pos_ += rot_ * Vec3(0.0, dist, 0.0);
-                rot_ = rot_ * expMap(ang);
-
-                this->pushOdom(next_time, Vec3(0.0, dist/dt, 0.0), ang_vel_wheel);
-                current_time_ = next_time;
-            }
-
-            this->trimBuffers();
-        }
-
-        // Accumulate the raw gyroscope readings of a stationary window and average its middle part.
-        // The `data_mutex_` must be held by the caller.
-        void updateGyrBias(const int64_t t, const Vec3& gyr_raw)
-        {
-            if(!estimate_gyr_bias_)
-            {
-                return;
-            }
-
-            bias_window_.push_back({t, gyr_raw});
-            const int64_t window_time = bias_window_.back().t - bias_window_.front().t;
-            if(window_time <= (int64_t)(zero_vel_time_*kNanoToSec))
-            {
-                return;
-            }
-
-            // Discard the edges of the window as they are polluted by the start/stop motion
-            const int64_t offset = (int64_t)(0.5*(zero_vel_time_ - bias_use_time_)*kNanoToSec);
-            const int64_t t_min = bias_window_.front().t + offset;
-            const int64_t t_max = bias_window_.back().t - offset;
-            Vec3 sum = Vec3::Zero();
-            int num = 0;
-            for(const auto& sample : bias_window_)
-            {
-                if((sample.t >= t_min) && (sample.t <= t_max))
-                {
-                    sum += sample.ang_vel;
-                    ++num;
-                }
-            }
-            if(num > 0)
-            {
-                gyr_bias_ = sum / (double)num;
-            }
-
-            // Limit the length of the accumulation window
-            const int64_t t_drop = t - (int64_t)(bias_max_time_*kNanoToSec) - 2*offset;
-            while(!bias_window_.empty() && (bias_window_.front().t < t_drop))
-            {
-                bias_window_.pop_front();
-            }
-        }
-
-        // Store and publish the odometry at the current state. The velocities are given in the
-        // wheel frame. The `data_mutex_` must be held by the caller.
-        void pushOdom(const int64_t t, const Vec3& vel_wheel, const Vec3& ang_vel_wheel)
-        {
-            const Mat4 T_odom_wheel = posRotToTransform(pos_, logMap(rot_));
-            const Mat4 T_odom_imu = T_odom_wheel * T_wheel_imu_;
-
             OdomSample sample;
-            sample.t = t;
-            sample.pos = T_odom_imu.block<3, 1>(0, 3);
-            sample.rot = T_odom_imu.block<3, 3>(0, 0);
+            sample.t = out.t;
+            sample.pos = out.pos;
+            sample.rot = out.rot;
             odom_history_.push_back(sample);
 
-            // Velocity of the IMU origin, expressed in the IMU frame (nav_msgs/Odometry expresses
-            // the twist in the child frame)
-            const Mat3 R_imu_wheel = T_imu_wheel_.block<3, 3>(0, 0);
-            const Vec3 p_wheel_imu = T_wheel_imu_.block<3, 1>(0, 3);
-            const Vec3 vel_imu = R_imu_wheel * (vel_wheel + ang_vel_wheel.cross(p_wheel_imu));
-            const Vec3 ang_vel_imu = R_imu_wheel * ang_vel_wheel;
-
+            // nav_msgs/Odometry expresses the twist in the child frame (IMU)
             nav_msgs::msg::Odometry msg;
-            msg.header.stamp = rclcpp::Time(t);
+            msg.header.stamp = rclcpp::Time(out.t);
             msg.header.frame_id = "odom";
             msg.child_frame_id = "imu";
             msg.pose.pose.position.x = sample.pos[0];
@@ -528,12 +368,12 @@ class WheelGyroOdometryNode : public rclcpp::Node
             msg.pose.pose.orientation.y = q.y();
             msg.pose.pose.orientation.z = q.z();
             msg.pose.pose.orientation.w = q.w();
-            msg.twist.twist.linear.x = vel_imu[0];
-            msg.twist.twist.linear.y = vel_imu[1];
-            msg.twist.twist.linear.z = vel_imu[2];
-            msg.twist.twist.angular.x = ang_vel_imu[0];
-            msg.twist.twist.angular.y = ang_vel_imu[1];
-            msg.twist.twist.angular.z = ang_vel_imu[2];
+            msg.twist.twist.linear.x = out.vel_imu[0];
+            msg.twist.twist.linear.y = out.vel_imu[1];
+            msg.twist.twist.linear.z = out.vel_imu[2];
+            msg.twist.twist.angular.x = out.ang_vel_imu[0];
+            msg.twist.twist.angular.y = out.ang_vel_imu[1];
+            msg.twist.twist.angular.z = out.ang_vel_imu[2];
             odom_pub_->publish(msg);
 
             // Drop the odometry that is too old to be of any use for the undistortion
@@ -547,21 +387,6 @@ class WheelGyroOdometryNode : public rclcpp::Node
             if(num_pc_waiting_ > 0)
             {
                 odom_cv_.notify_all();
-            }
-        }
-
-        // Drop the raw readings that have already been integrated.
-        // The `data_mutex_` must be held by the caller.
-        void trimBuffers()
-        {
-            const int64_t t_min = current_time_ - (int64_t)(sensor_buffer_time_*kNanoToSec);
-            while((encoder_samples_.size() > 2) && (encoder_samples_[1].t < t_min))
-            {
-                encoder_samples_.pop_front();
-            }
-            while((gyr_samples_.size() > 2) && (gyr_samples_[1].t < t_min))
-            {
-                gyr_samples_.pop_front();
             }
         }
 
@@ -819,26 +644,16 @@ class WheelGyroOdometryNode : public rclcpp::Node
             odom_twist_pub_->publish(odom_msg);
         }
 
-        double wheel_scale_ = 1.0;
-        double encoder_wrap_ = 16777216.0;
+        std::unique_ptr<WheelGyroOdometry> odometry_;
+        bool use_acc_slip_window_ = false;
+        bool acc_in_m_s2_ = true;
         Mat4 T_imu_lidar_ = Mat4::Identity();
-        Mat4 T_imu_wheel_ = Mat4::Identity();
-        Mat4 T_wheel_imu_ = Mat4::Identity();
 
-        Vec3 gyr_bias_ = Vec3::Zero();
-        bool estimate_gyr_bias_ = true;
-        double zero_vel_time_ = 3.0;
-        double bias_use_time_ = 2.0;
-        double bias_max_time_ = 10.0;
-        double zero_vel_rot_thr_ = 1e-3;
-
-        double init_yaw_ = M_PI/2.0;
         bool undistort_pc_ = true;
         double time_field_multiplier_ = 1e-9;
         bool absolute_time_ = false;
         bool publish_tf_ = true;
         double odom_buffer_time_ = 5.0;
-        double sensor_buffer_time_ = 2.0;
         double max_pc_wait_time_ = 2.0;
 
         // Feature extraction, only used by the undistortion thread (thus no mutex needed).
@@ -850,21 +665,6 @@ class WheelGyroOdometryNode : public rclcpp::Node
         int64_t median_dt_ = -1;
         bool channel_warning_ = false;
 
-        // Encoder unwrapping state
-        bool has_encoder_ = false;
-        double last_raw_count_ = 0.0;
-        double unwrapped_count_ = 0.0;
-
-        // Odometry state (pose of the wheel frame in the odom frame)
-        bool odom_initialised_ = false;
-        int64_t current_time_ = 0;
-        Vec3 pos_ = Vec3::Zero();
-        Mat3 rot_ = Mat3::Identity();
-        double total_travelled_distance_ = 0.0;
-
-        std::deque<EncoderSample> encoder_samples_;
-        std::deque<GyrSample> gyr_samples_;
-        std::deque<GyrSample> bias_window_;
         std::deque<OdomSample> odom_history_;
         int num_pc_waiting_ = 0;
 
