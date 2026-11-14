@@ -97,6 +97,21 @@ const double kLineEigenRatio = 4.0;
 const double kLineVoxelSize = 0.25;                     // m
 const int kLinePartnerCandidates = 10;
 const double kPointToLineMinSeparation = 0.05;          // m
+// The gravity held constant in the IMU windows at a world-frame estimate from a batch (the equations of gp_map's
+// gravity initialisation): the odometry's own poses at the window starts, the IMU preintegrated between them, solving
+// for the gravity, the biases and the velocities. First run once the buffered windows span kGravityBatchMinTime,
+// kGravityBatchMinRot of cumulated rotation and kGravityBatchMinTrans of cumulated translation (or kGravityBatchMaxTime
+// without), then again every kGravityBatchUpdate on the most recent span covering the same thresholds (within the last
+// kGravityBatchMaxTime). Before the first batch, the gravity is estimated per window. The batch has the windows' acc
+// bias prior (zero, std 1), and is rejected (the previous gravity kept) when its gravity is further than
+// kGravityBatchMaxAngle from the reference: the previous batch's, or the current window's for the first batch
+const bool kGravityBatch = true;
+const double kGravityBatchMinTime = 10.0;               // s
+const double kGravityBatchMinRot = 45.0;                // deg
+const double kGravityBatchMinTrans = 2.0;               // m
+const double kGravityBatchMaxTime = 60.0;               // s
+const double kGravityBatchUpdate = 5.0;                 // s
+const double kGravityBatchMaxAngle = 20.0;              // deg
 
 struct LidarOdometryParams
 {
@@ -458,6 +473,27 @@ class LidarOdometry
         double trans_eig1_ = 0.0;
         // The current window's solve has the gyroscope bias prior (see kWeakGyrBiasOutlierStd), after a first solve flagged it
         bool gyr_prior_active_ = false;
+        // The gravity batch (see kGravityBatch): one node per IMU window, the pose and the velocity (world frame) at the
+        // window's start and the IMU preintegrated over the window
+        struct GravityNode
+        {
+            int64_t t0 = 0;
+            int64_t t1 = 0;
+            Mat4 pose = Mat4::Identity();
+            Vec3 vel = Vec3::Zero();
+            ugpm::PreintMeas preint;
+        };
+        std::deque<GravityNode> gravity_nodes_;
+        // The batch's gravity (world frame), held in the IMU windows once gravity_batch_done_
+        Vec3 gravity_world_ = Vec3::Zero();
+        bool gravity_batch_done_ = false;
+        int64_t gravity_batch_last_t_ = 0;
+        // The current window's gravity held constant at gravity_world_
+        bool gravity_fixed_ = false;
+        // The node buffer updated with the current window, and the batch run when due
+        void gravityBatchUpdate(const ugpm::ImuData& imu_data, const int64_t t0, const int64_t t1);
+        // The batch over the nodes from first on: false if not usable
+        bool gravityBatchSolve(const size_t first);
         // The window's gyroscope bias held at the filter mean (see kGyrBiasLockGyrMin)
         bool gyr_locked_ = false;
         // The mode of the current window (see kSaturationRun: degraded from params_.mode on IMU saturation)

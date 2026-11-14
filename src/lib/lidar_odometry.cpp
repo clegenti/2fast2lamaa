@@ -2,6 +2,7 @@
 #include "lice/scan_observability.h"
 #include "lice/math_utils.h"
 #include <cstdlib>
+#include <iomanip>
 #include <iostream>
 #include <limits>
 #include <map>
@@ -490,6 +491,16 @@ void LidarOdometry::optimise()
 
     // Before the solve: the weak directions of the scan, for gp_map's registration
     const std::vector<Pointd> observability_pts = computeScanObservability(state, t1);
+    // The window's gravity held at the batch's (see kGravityBatch), in the frame of the window's start
+    gravity_fixed_ = false;
+    if(kGravityBatch && gravity_batch_done_ && (window_mode_ == LidarOdometryMode::IMU) && !is_2d_ && !first_optimisation_)
+    {
+        current_pose_mutex_.lock();
+        const Mat3 R_w = ugpm::expMap(current_rot_);
+        current_pose_mutex_.unlock();
+        state_blocks_[2] = R_w.transpose()*gravity_world_;
+        gravity_fixed_ = true;
+    }
     if(gyr_locked_)
     {
         state_blocks_[1] = gyr_bias_filt_;
@@ -565,6 +576,12 @@ void LidarOdometry::optimise()
         gyr_prior_active_ = true;
         state_blocks_[1] = gyr_bias_filt_;
         final_associations = finalSolve();
+    }
+
+    // The gravity batch's node of this window (the pose at the window's start, before this window moves it to t1)
+    if(kGravityBatch && !first_optimisation_)
+    {
+        gravityBatchUpdate(imu_data, t0, t1);
     }
 
     // The pose at t1 from this window's own solve: the pose at t0 (the previous window's t1), then the window's
@@ -1305,6 +1322,10 @@ void LidarOdometry::addBlocks(ceres::Problem& problem, bool vel_only)
     {
         problem.SetParameterBlockConstant(state_blocks_[1].data());
     }
+    if(gravity_fixed_ && !vel_only)
+    {
+        problem.SetParameterBlockConstant(state_blocks_[2].data());
+    }
 }
 
 
@@ -1889,3 +1910,179 @@ void LidarOdometry::correctAndPublishPc(
 }
 
 
+
+
+
+// The residual of gp_map's gravity initialisation (GravityBiasCostFunctor in submap_manager.cpp): the IMU
+// preintegrated between two poses against the poses, with the gravity (world frame), the biases (the preintegration's
+// correction, as the odometry's state) and the velocities (world frame) of the two poses
+struct OdometryGravityBiasCostFunctor
+{
+    OdometryGravityBiasCostFunctor(const ugpm::PreintMeas& preint_meas, const Mat4& pose_A, const Mat4& pose_B, const double delta_t)
+        : preint_meas_(preint_meas), pose_A_(pose_A), pose_B_(pose_B), delta_t_(delta_t) {}
+
+    template<typename T>
+    bool operator()(const T* const gravity, const T* const bias_acc, const T* const bias_gyr, const T* const vel_A, const T* const vel_B, T* residuals) const
+    {
+        Eigen::Map<const Eigen::Matrix<T, 3, 1>> gravity_vec(gravity);
+        Eigen::Map<const Eigen::Matrix<T, 3, 1>> bias_acc_vec(bias_acc);
+        Eigen::Map<const Eigen::Matrix<T, 3, 1>> bias_gyr_vec(bias_gyr);
+        Eigen::Map<Eigen::Matrix<T, 9, 1>> residuals_vec(residuals);
+        const Eigen::Matrix<T, 3, 1> p_A = pose_A_.block(0, 3, 3, 1).cast<T>();
+        const Eigen::Matrix<T, 3, 1> p_B = pose_B_.block(0, 3, 3, 1).cast<T>();
+        const Eigen::Matrix<T, 3, 3> R_A = pose_A_.block(0, 0, 3, 3).cast<T>();
+        const Eigen::Matrix<T, 3, 3> R_B = pose_B_.block(0, 0, 3, 3).cast<T>();
+        const Eigen::Matrix<T, 3, 1> v_A(vel_A[0], vel_A[1], vel_A[2]);
+        const Eigen::Matrix<T, 3, 1> v_B(vel_B[0], vel_B[1], vel_B[2]);
+        Eigen::Matrix<T, 3, 1> delta_r_correction = preint_meas_.d_delta_R_d_bw.template cast<T>()*bias_gyr_vec;
+        Eigen::Matrix<T, 3, 3> delta_R_correction;
+        ceres::AngleAxisToRotationMatrix(delta_r_correction.data(), delta_R_correction.data());
+        const Eigen::Matrix<T, 3, 3> delta_R = preint_meas_.delta_R.template cast<T>()*delta_R_correction;
+        const Eigen::Matrix<T, 3, 1> delta_v = preint_meas_.delta_v.template cast<T>() + preint_meas_.d_delta_v_d_bf.template cast<T>()*bias_acc_vec + preint_meas_.d_delta_v_d_bw.template cast<T>()*bias_gyr_vec;
+        const Eigen::Matrix<T, 3, 1> delta_p = preint_meas_.delta_p.template cast<T>() + preint_meas_.d_delta_p_d_bf.template cast<T>()*bias_acc_vec + preint_meas_.d_delta_p_d_bw.template cast<T>()*bias_gyr_vec;
+        Eigen::Matrix<T, 3, 3> rot_error = R_A.transpose()*R_B*delta_R.transpose();
+        Eigen::Matrix<T, 3, 1> rot_error_vec;
+        ceres::RotationMatrixToAngleAxis(rot_error.data(), rot_error_vec.data());
+        residuals_vec.template block<3,1>(0,0) = rot_error_vec;
+        residuals_vec.template block<3,1>(3,0) = R_A.transpose()*(p_B - p_A - v_A*delta_t_ - T(0.5)*gravity_vec*delta_t_*delta_t_) - delta_p;
+        residuals_vec.template block<3,1>(6,0) = R_A.transpose()*(v_B - v_A - gravity_vec*delta_t_) - delta_v;
+        return true;
+    }
+
+    private:
+        const ugpm::PreintMeas& preint_meas_;
+        const Mat4& pose_A_;
+        const Mat4& pose_B_;
+        const double delta_t_;
+};
+
+
+void LidarOdometry::gravityBatchUpdate(const ugpm::ImuData& imu_data, const int64_t t0, const int64_t t1)
+{
+    // A gap (a window not in IMU mode, or not contiguous): the buffer started again
+    if((window_mode_ != LidarOdometryMode::IMU) || is_2d_ || (!gravity_nodes_.empty() && (gravity_nodes_.back().t1 != t0)))
+    {
+        gravity_nodes_.clear();
+    }
+    if((window_mode_ != LidarOdometryMode::IMU) || is_2d_)
+    {
+        return;
+    }
+    GravityNode node;
+    node.t0 = t0;
+    node.t1 = t1;
+    current_pose_mutex_.lock();
+    node.pose.block<3,3>(0,0) = ugpm::expMap(current_rot_);
+    node.pose.block<3,1>(0,3) = current_pos_;
+    current_pose_mutex_.unlock();
+    node.vel = node.pose.block<3,3>(0,0)*state_blocks_[3];
+    ugpm::PreintOption opts;
+    opts.type = ugpm::PreintType::LPM;
+    opts.correlate = false;
+    ugpm::ImuPreintegration preint(imu_data, nanosToImuTime(t0), nanosToImuTime(t1), opts, ugpm::PreintPrior(), false, 1);
+    node.preint = preint.get();
+    gravity_nodes_.push_back(node);
+    while((gravity_nodes_.size() > 1) && ((t0 - gravity_nodes_.front().t0)*1e-9 > kGravityBatchMaxTime))
+    {
+        gravity_nodes_.pop_front();
+    }
+
+    const bool due = !gravity_batch_done_ || ((t0 - gravity_batch_last_t_)*1e-9 >= kGravityBatchUpdate);
+    if(!due || (gravity_nodes_.size() < 3))
+    {
+        return;
+    }
+    // The most recent span that covers the thresholds: walked back from the newest node
+    double rot = 0.0;
+    double trans = 0.0;
+    size_t first = gravity_nodes_.size() - 1;
+    bool covered = false;
+    while(first > 0)
+    {
+        const Mat4& a = gravity_nodes_[first - 1].pose;
+        const Mat4& b = gravity_nodes_[first].pose;
+        rot += logMap(a.block<3,3>(0,0).transpose()*b.block<3,3>(0,0)).norm();
+        trans += (b.block<3,1>(0,3) - a.block<3,1>(0,3)).norm();
+        --first;
+        if(((t0 - gravity_nodes_[first].t0)*1e-9 >= kGravityBatchMinTime) && (rot >= kGravityBatchMinRot*M_PI/180.0) && (trans >= kGravityBatchMinTrans))
+        {
+            covered = true;
+            break;
+        }
+    }
+    // Before the first batch, the whole buffer once it spans kGravityBatchMaxTime even if not covered
+    const bool fallback = !gravity_batch_done_ && ((t0 - gravity_nodes_.front().t0)*1e-9 >= kGravityBatchMaxTime - 0.05);
+    if(covered || fallback)
+    {
+        const bool ok = gravityBatchSolve(covered ? first : 0);
+        gravity_batch_done_ = gravity_batch_done_ || ok;
+        gravity_batch_last_t_ = t0;
+    }
+    else if(gravity_batch_done_)
+    {
+        gravity_batch_last_t_ = t0;
+    }
+}
+
+
+bool LidarOdometry::gravityBatchSolve(const size_t first)
+{
+    std::vector<GravityNode> nodes(gravity_nodes_.begin() + first, gravity_nodes_.end());
+    const int n = (int)nodes.size();
+    if(n < 3)
+    {
+        return false;
+    }
+    // Initial guess: the previous batch's gravity (else the current window's, in the world frame), the filtered biases
+    current_pose_mutex_.lock();
+    const Mat3 R_w = ugpm::expMap(current_rot_);
+    current_pose_mutex_.unlock();
+    Vec3 gravity = gravity_batch_done_ ? gravity_world_ : Vec3(R_w*state_blocks_[2]);
+    Vec3 ba = acc_bias_filt_;
+    Vec3 bg = gyr_bias_filt_;
+    std::vector<Vec3> vels(n);
+    for(int i = 0; i < n; ++i)
+    {
+        vels[i] = nodes[i].vel;
+    }
+    ceres::Problem problem;
+    problem.AddParameterBlock(gravity.data(), 3, new ceres::SphereManifold<3>());
+    problem.AddParameterBlock(ba.data(), 3);
+    problem.AddParameterBlock(bg.data(), 3);
+    for(int i = 0; i < n; ++i)
+    {
+        problem.AddParameterBlock(vels[i].data(), 3);
+    }
+    for(int i = 1; i < n; ++i)
+    {
+        const double dt = (nodes[i].t0 - nodes[i-1].t0)*1e-9;
+        auto* cost = new ceres::AutoDiffCostFunction<OdometryGravityBiasCostFunctor, 9, 3, 3, 3, 3, 3>(
+                new OdometryGravityBiasCostFunctor(nodes[i-1].preint, nodes[i-1].pose, nodes[i].pose, dt));
+        problem.AddResidualBlock(cost, nullptr, gravity.data(), ba.data(), bg.data(), vels[i-1].data(), vels[i].data());
+    }
+    // The windows' acc bias prior: without it, the gravity and the acc bias trade off (tens of degrees of tilt)
+    problem.AddResidualBlock(new ZeroPrior(3, 1.0), NULL, ba.data());
+    ceres::Solver::Options options;
+    options.max_num_iterations = 100;
+    options.linear_solver_type = ceres::SPARSE_NORMAL_CHOLESKY;
+    ceres::Solver::Summary summary;
+    ceres::Solve(options, &problem, &summary);
+    if(!summary.IsSolutionUsable() || !gravity.allFinite() || !ba.allFinite())
+    {
+        return false;
+    }
+    const Vec3 g_ref = gravity_batch_done_ ? gravity_world_ : Vec3(R_w*state_blocks_[2]);
+    const double angle = std::acos(std::clamp(gravity.normalized().dot(g_ref.normalized()), -1.0, 1.0))*180.0/M_PI;
+    if(angle > kGravityBatchMaxAngle)
+    {
+        std::cout << std::setprecision(6) << "Gravity batch rejected: " << angle << " deg from the reference" << std::endl;
+        return false;
+    }
+    if(!gravity_batch_done_)
+    {
+        std::cout << std::setprecision(6) << "Gravity batch: " << n << " windows over " << (nodes.back().t0 - nodes.front().t0)*1e-9
+                  << " s, gravity " << gravity.transpose() << ", acc bias " << ba.transpose() << std::endl;
+    }
+    gravity_world_ = gravity.normalized()*state_blocks_[2].norm();
+    return true;
+}
