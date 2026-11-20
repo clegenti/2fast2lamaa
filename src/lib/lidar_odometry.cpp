@@ -143,7 +143,13 @@ void LidarOdometry::addPc(const std::shared_ptr<std::vector<Pointd>>& pc, const 
     last_pc_time_ = t;
     mutex_.unlock();
 
+    // In the subscriber's callback (not the odometry thread): a scan that takes longer than the
+    // scan period here holds the next messages back
+    StopWatch sw;
+    sw.start();
     splitAndFeatureExtraction(pc, t);
+    sw.stop();
+    sw.print("Lidar feature extraction time");
 }
 
 void LidarOdometry::addAccSample(const Vec3& acc, const int64_t t)
@@ -433,16 +439,116 @@ bool LidarOdometry::isSaturated(const std::vector<ugpm::ImuSample>& samples, con
 }
 
 
+bool LidarOdometry::isClipped(const std::vector<ugpm::ImuSample>& samples, const size_t i, const int axis) const
+{
+    const double v = samples[i].data[axis];
+    const bool eq_prev = (i > 0) && (samples[i-1].data[axis] == v);
+    const bool eq_next = (i + 1 < samples.size()) && (samples[i+1].data[axis] == v);
+    return (eq_prev || eq_next) && (std::abs(v) >= kGyrSaturationMin) && (std::abs(v) >= (1.0 - kClipLevelTolerance)*gyr_max_abs_[axis]);
+}
+
+
+ugpm::ImuData LidarOdometry::addClipExcess(const ugpm::ImuData& imu_data, const double excess) const
+{
+    ugpm::ImuData output = imu_data;
+    for(size_t i = 0; i < imu_data.gyr.size(); ++i)
+    {
+        for(int k = 0; k < 3; ++k)
+        {
+            if(isClipped(imu_data.gyr, i, k))
+            {
+                output.gyr[i].data[k] += std::copysign(excess, imu_data.gyr[i].data[k]);
+            }
+        }
+    }
+    return output;
+}
+
+
+void LidarOdometry::clipGridSearch(ugpm::ImuData& imu_data, State& state, const int64_t t0
+        , const std::vector<std::shared_ptr<std::vector<Pointd> > >& features
+        , const std::vector<std::shared_ptr<std::vector<Pointd> > >& sparse_features
+        , const std::set<int>& types)
+{
+    // Every hypothesis starts from the window's initial state
+    const std::vector<Vec3> initial_blocks = state_blocks_;
+    std::vector<double> excesses;
+    std::vector<double> costs;
+    std::vector<int> nb_res;
+    for(double excess = 0.0; excess <= kClipGridMax + 1e-9; excess += kClipGridStep)
+    {
+        state_blocks_ = initial_blocks;
+        State hypothesis(addClipExcess(imu_data, excess), nanosToImuTime(t0), 200.0, window_mode_);
+        for(int k = 0; k < kClipGridSolves; ++k)
+        {
+            createProblemAssociateAndOptimise(features, sparse_features, hypothesis, types, 10);
+        }
+        excesses.push_back(excess);
+        costs.push_back(last_solve_cost_);
+        nb_res.push_back(last_solve_nb_res_);
+    }
+    state_blocks_ = initial_blocks;
+
+    // The cost of a residual at max_feature_dist (Cauchy loss of scale loss_function_scale on the residuals divided by
+    // lidar_std) for each association a hypothesis has fewer than the one with the most
+    const double c = params_.loss_function_scale;
+    const double s = params_.max_feature_dist/params_.lidar_std;
+    const double missing_cost = 0.5*c*c*std::log1p(s*s/(c*c));
+    const int max_nb_res = *std::max_element(nb_res.begin(), nb_res.end());
+    std::vector<double> scores(excesses.size());
+    size_t best = 0;
+    for(size_t h = 0; h < excesses.size(); ++h)
+    {
+        scores[h] = costs[h] + missing_cost*(max_nb_res - nb_res[h]);
+        if(scores[h] < scores[best])
+        {
+            best = h;
+        }
+    }
+    // A flat or noisy landscape (e.g. the clipped samples only in the window's margins): no excess
+    if(scores[best] > (1.0 - kClipGridMinGain)*scores[0])
+    {
+        best = 0;
+    }
+    if(best > 0)
+    {
+        imu_data = addClipExcess(imu_data, excesses[best]);
+        state = State(imu_data, nanosToImuTime(t0), 200.0, window_mode_);
+    }
+}
+
+
 void LidarOdometry::optimise()
 {
 
     // Get the data for optimisation
     auto [features, sparse_features, imu_data, t0, t1] = getDataForOptimisation();
 
+    // Clipped gyroscope (see kClipGrid)
+    clip_window_ = false;
+    if(kClipGrid && (params_.mode == LidarOdometryMode::IMU))
+    {
+        for(const auto& s : imu_data.gyr)
+        {
+            for(int k = 0; k < 3; ++k)
+            {
+                gyr_max_abs_[k] = std::max(gyr_max_abs_[k], std::abs(s.data[k]));
+            }
+        }
+        for(size_t i = 0; (i < imu_data.gyr.size()) && !clip_window_; ++i)
+        {
+            for(int k = 0; k < 3; ++k)
+            {
+                clip_window_ = clip_window_ || isClipped(imu_data.gyr, i, k);
+            }
+        }
+        clip_window_ = clip_window_ && !first_optimisation_;
+    }
 
-    // The window's mode (see kSaturationRun): degraded where the gyroscope saturates
+    // The window's mode (see kSaturationRun): degraded where the gyroscope saturates, unless the clipped samples are
+    // handled by the grid search (kClipGrid)
     window_mode_ = params_.mode;
-    if(!first_optimisation_ && (params_.mode == LidarOdometryMode::IMU) && isSaturated(imu_data.gyr, kGyrSaturationMin, kGyrSaturationMinDuration))
+    if(!first_optimisation_ && !clip_window_ && (params_.mode == LidarOdometryMode::IMU) && isSaturated(imu_data.gyr, kGyrSaturationMin, kGyrSaturationMinDuration))
     {
         window_mode_ = LidarOdometryMode::NO_IMU;
     }
@@ -546,6 +652,12 @@ void LidarOdometry::optimise()
         params_.max_feature_dist = save_max_feature_dist;
         delete loss_function_;
         loss_function_ = save_loss_function;
+    }
+
+    // Clipped gyroscope: the excess rate of the clipped samples from a grid search (see kClipGrid)
+    if(clip_window_ && (window_mode_ == LidarOdometryMode::IMU))
+    {
+        clipGridSearch(imu_data, state, t0, features, sparse_features, types);
     }
 
     // The final optimisation: with the intensity features, in kIntensityReassociationSteps solves, the
@@ -885,6 +997,8 @@ std::vector<DataAssociation> LidarOdometry::createProblemAssociateAndOptimise(
     ceres::Solver::Summary summary;
     ceres::Solve(options, &problem, &summary);
     //std::cout << summary.FullReport() << std::endl;
+    last_solve_cost_ = summary.final_cost;
+    last_solve_nb_res_ = problem.NumResiduals();
 
     return data_associations;
 }
@@ -1707,10 +1821,14 @@ void LidarOdometry::prepareNextState(const State& state)
             const Vec3 gyr_diff = state_blocks_[1] - gyr_bias_filt_;
             // A window solved again with the gyroscope bias prior, or with its gyroscope bias held, does not update the
             // gyroscope bias filter
-            const bool gyr_frozen = gyr_prior_active_ || gyr_locked_;
+            // A window with clipped gyroscope samples (see kClipGrid) updates neither filter
+            const bool gyr_frozen = gyr_prior_active_ || gyr_locked_ || clip_window_;
             // Exponentially weighted variance, using the deviation from the previous filtered value
-            acc_bias_var_ = (1.0 - alpha) * (acc_bias_var_ + alpha * acc_diff.cwiseProduct(acc_diff));
-            acc_bias_filt_ += alpha * acc_diff;
+            if(!clip_window_)
+            {
+                acc_bias_var_ = (1.0 - alpha) * (acc_bias_var_ + alpha * acc_diff.cwiseProduct(acc_diff));
+                acc_bias_filt_ += alpha * acc_diff;
+            }
             if(!gyr_frozen)
             {
                 gyr_bias_var_ = (1.0 - alpha) * (gyr_bias_var_ + alpha * gyr_diff.cwiseProduct(gyr_diff));

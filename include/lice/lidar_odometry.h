@@ -81,6 +81,20 @@ const double kWeakGyrBiasPriorMinStd = 1e-4;            // rad/s
 const int kSaturationRun = 4;
 const double kGyrSaturationMin = 1.0;                   // rad/s
 const double kGyrSaturationMinDuration = 0.06;          // s
+// Clipped gyroscope (kClipGrid): a window with clipped samples (2 or more strictly equal consecutive values of at
+// least kGyrSaturationMin on an axis, at the largest magnitude seen so far on that axis within kClipLevelTolerance:
+// the positive and negative clips differ slightly) is solved in IMU mode instead of NO_IMU. The clipped samples miss
+// the excess of the true rate (about 40 deg/s at the ENWIDE OS0's 250 deg/s), which the lidar alone does not pull
+// back: a grid of excess rates, 0 to kClipGridMax by kClipGridStep and moved away from zero, is added to them, each
+// hypothesis solved kClipGridSolves times (association and solve), and the one of the lowest final cost (plus, per
+// association fewer than the hypothesis with the most, the cost of a residual at max_feature_dist) is kept, unless it
+// is less than kClipGridMinGain (relative) better than no excess. The bias filters are not updated by these windows
+const bool kClipGrid = true;
+const double kClipLevelTolerance = 1e-3;
+const double kClipGridMax = 100.0*M_PI/180.0;           // rad/s
+const double kClipGridStep = 10.0*M_PI/180.0;           // rad/s
+const int kClipGridSolves = 2;
+const double kClipGridMinGain = 0.02;
 // The type given to the targets left out of an association (no feature has it)
 const int kMaskedTarget = -1000;
 // The point-to-point features matched to a line where the local map is a line there, from a voxel map of the local
@@ -503,6 +517,22 @@ class LidarOdometry
         // Whether one of the samples has kSaturationRun strictly equal values of at least min_abs on an axis, the run
         // lasting more than min_duration (s, from its first sample to its last)
         static bool isSaturated(const std::vector<ugpm::ImuSample>& samples, const double min_abs, const double min_duration = 0.0);
+        // Clipped gyroscope (see kClipGrid): the largest magnitude seen so far per axis, whether the current window has
+        // clipped samples (and does not update the bias filters), and the final cost and number of residuals of the
+        // last createProblemAssociateAndOptimise
+        Vec3 gyr_max_abs_ = Vec3::Zero();
+        bool clip_window_ = false;
+        double last_solve_cost_ = 0.0;
+        int last_solve_nb_res_ = 0;
+        // Whether the sample is clipped: in a run of 2 or more strictly equal values at the largest magnitude seen
+        bool isClipped(const std::vector<ugpm::ImuSample>& samples, const size_t i, const int axis) const;
+        // The samples with the clipped ones moved away from zero by excess
+        ugpm::ImuData addClipExcess(const ugpm::ImuData& imu_data, const double excess) const;
+        // The grid search of kClipGrid: the window's IMU data with the excess of the best hypothesis, its state rebuilt
+        void clipGridSearch(ugpm::ImuData& imu_data, State& state, const int64_t t0
+                , const std::vector<std::shared_ptr<std::vector<Pointd> > >& features
+                , const std::vector<std::shared_ptr<std::vector<Pointd> > >& sparse_features
+                , const std::set<int>& types);
         // The weakest translation eigenvalue of the recent scans (time ns, value), over kWeakObsWindow
         std::deque<std::pair<int64_t, double> > recent_weakest_eig_;
         // The velocity prior std of the current window (<= 0: none)
