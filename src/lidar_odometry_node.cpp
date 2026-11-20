@@ -108,6 +108,9 @@ class LidarOdometryNode : public rclcpp::Node, public LidarOdometryPublisher
             params.unsorted_pc = readFieldBool(this, "unsorted_pc", false);
 
             params.planar_only = readFieldBool(this, "planar_only", false);
+            // force_edges: the edges in every scan, not only in the weakly observable sections (with
+            // use_advanced_features). It replaces planar_only (= !force_edges) and wins when both are given
+            params.planar_only = !readFieldBool(this, "force_edges", !params.planar_only);
             params.use_advanced_features = readFieldBool(this, "use_advanced_features", false);
 
             params.publish_associations = readFieldBool(this, "publish_associations", false);

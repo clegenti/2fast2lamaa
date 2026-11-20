@@ -1,0 +1,22 @@
+# Boreas (newer sequences, "self-collected" in the paper): Velodyne Alpha Prime and the Applanix IMU.
+# See config/sensors/template.yaml for the fields.
+lidar_topic: /velodyne_points
+imu_topic: /imu/data
+
+# T_IMU_LiDAR: p_imu = R p_lidar + t, R as a rotation vector (rad)
+calib_position: [0.0, 0.0, -0.28]
+calib_rotation: [2.92077461, -1.15627809, -0.00226139]
+
+min_range: 5.0
+max_range: 200.0
+unsorted_pc: false
+
+key_framing: true
+submap_length: 300.0
+free_space_carving: true
+
+# Significantly improves Boreas tunnel localization
+force_edges: true
+minimum_intensity: 2.0
+gravity: 9.80
+rviz_flip: true

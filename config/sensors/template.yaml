@@ -1,0 +1,49 @@
+# Sensor config of 2Fast-2Lamaa: the fields, with the default of the optional ones. Copy this file for a new
+# sensor and pass it to the launch files (sensor_config:=<path>, or the name of a file of config/sensors).
+# The other parameters are in config/parameters.yaml; the ones set here override it.
+
+# --- Required ---
+lidar_topic: /lidar/points
+# Accelerometer and gyroscope on the same topic
+imu_topic: /imu/data
+
+# T_IMU_LiDAR: p_imu = R p_lidar + t, R as a rotation vector (rad)
+calib_position: [0.0, 0.0, 0.0]
+calib_rotation: [0.0, 0.0, 0.0]
+
+# Range of the points used (m)
+min_range: 1.0
+max_range: 150.0
+
+# --- Optional (the defaults below) ---
+# True if the point cloud is not sorted by time (e.g. Ouster)
+unsorted_pc: false
+
+# Key framing in gp_map (thresholds in config/parameters.yaml): with it, gp_map registers up to 8000 points
+# per scan, without it 2000
+key_framing: false
+# Length of the submaps (m) of a topometric map, needed for the localization in that map and by slam.launch.py
+# (<= 0: a single map)
+submap_length: -1.0
+# Free-space carving in gp_map (radius in config/parameters.yaml)
+free_space_carving: false
+
+# Use edge features on every scan, not only in weak-observability sections. Significantly improves Boreas
+# tunnel localization; degrades Livox and the GEODE Ouster
+force_edges: false
+
+# Voxel size (m) of both the odometry features and the map (default: the one of config/parameters.yaml)
+# voxel_size: 0.20
+
+# Lowest intensity of the points used for the intensity features (default: the one of config/parameters.yaml)
+# minimum_intensity: -1.0
+
+# IMU, shared by lidar_scan_odometry and gp_map
+acc_in_m_per_s2: true     # false if the accelerometer measures in g
+invert_imu: false         # flip the sign of the measurements (for some weird IMUs)
+acc_std: 0.02             # m/s^2
+gyr_std: 0.005            # rad/s
+gravity: 9.81             # m/s^2
+
+# Rotate the map by pi about x in rviz (for a z-down map frame)
+rviz_flip: false

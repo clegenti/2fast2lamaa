@@ -1,0 +1,20 @@
+# GEODE, device beta: Ouster OS1-64 and its internal IMU (the bags converted by
+# scripts/geode_to_ros2bags_lidar_imu.py). See config/sensors/template.yaml for the fields.
+lidar_topic: /ouster/points
+imu_topic: /ouster/imu
+
+# T_IMU_LiDAR of the Ouster (its internal IMU), from imu_to_sensor_transform of the dataset's metadata_beta.json
+# (the points are in the os_sensor frame)
+calib_position: [-0.006253, 0.011775, -0.007645]
+calib_rotation: [0.0, 0.0, 0.0]
+
+min_range: 1.0
+max_range: 150.0
+# The Ouster driver gives the points column by column, not in time order
+unsorted_pc: true
+
+key_framing: false
+submap_length: -1.0
+free_space_carving: false
+
+gravity: 9.81

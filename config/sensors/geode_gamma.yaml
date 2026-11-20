@@ -1,0 +1,20 @@
+# GEODE, device gamma: Livox AVIA and its internal IMU (the bags converted by
+# scripts/geode_to_ros2bags_lidar_imu.py, which turns the Livox messages into PointCloud2).
+# See config/sensors/template.yaml for the fields.
+lidar_topic: /livox/points
+imu_topic: /livox/imu
+
+# T_IMU_LiDAR of the Livox AVIA (its internal IMU)
+calib_position: [0.04165, 0.02326, -0.0284]
+calib_rotation: [0.0, 0.0, 0.0]
+
+min_range: 1.0
+max_range: 150.0
+# The converted Livox points are in time order, with their time relative to the stamp
+unsorted_pc: false
+
+key_framing: false
+submap_length: -1.0
+free_space_carving: false
+
+gravity: 9.81

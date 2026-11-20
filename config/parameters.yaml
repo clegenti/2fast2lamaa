@@ -1,0 +1,112 @@
+# Default parameters of 2Fast-2Lamaa, read by launch/odometry.launch.py, launch/slam.launch.py and
+# launch/localization.launch.py (launch argument params_file). Copy this file to change any of them.
+#
+# The sensor-specific parameters are not here: they come from the sensor config (config/sensors/*.yaml,
+# launch argument sensor_config) and override this file. These are the topics, the extrinsics, min/max range,
+# the point ordering, the IMU format and noise, the gravity, key framing, the submap length, free-space
+# carving, force_edges and, when the sensor config gives it, the voxel size.
+#
+# The commented-out parameters have a default that depends on other parameters (or are only used in some
+# modes): uncomment them to force a value.
+
+lidar_scan_odometry:
+  ros__parameters:
+    # State representation: imu (acc and gyr preintegration), gyr (gyr preintegration and constant velocity),
+    # no_imu (constant linear and angular velocity)
+    mode: imu
+    # Voxel size of the odometry features (m), the same as the map's (gp_map voxel_size)
+    feature_voxel_size: 0.20
+    # Features for the weakly observable sections: intensity features, small edges and (without force_edges)
+    # edges. gp_map registers the point features only when the odometry flags the scan as weak
+    use_advanced_features: true
+    max_associations_per_type: 1000
+    min_feature_dist: 0.05
+    max_feature_dist: 1.5
+    # max_feature_range: max_range of the sensor config
+    loss_function_scale: 1.0
+    lidar_std: 0.02
+    # Lowest intensity of the points used for the intensity features (<= 0: all)
+    minimum_intensity: -1.0
+    # Time field of the points: multiplier to seconds, and absolute (true) or relative to the stamp (false)
+    point_time_multiplier: 1.0e-9
+    absolute_time: false
+    # Point clouds scaled by this factor (for clouds not in metres)
+    point_cloud_scale: 1.0
+    # Comma-separated lidar channels to ignore (e.g. "3,17")
+    broken_channels: ""
+    # Set to true to output the dense undistorted point cloud
+    dense_pc_output: false
+    publish_associations: false
+    # num_threads: 4, capped by what the host has
+
+gp_map:
+  ros__parameters:
+    # Voxel size of the map (m), the same as the odometry's (lidar_scan_odometry feature_voxel_size)
+    voxel_size: 0.20
+    # The scans are downsampled to this factor times voxel_size for the registration (<= 0: no downsampling)
+    voxel_size_factor_for_registration: 2.0
+    # Cap on the points of each registration: 8000 with key framing and 2000 without
+    # max_num_pts_for_registration: 2000
+    # The registration voxel and loss scale made finer in small scenes (corridors, tunnels): they follow the
+    # size of each scan relative to adaptive_reference_range (m), down to adaptive_min_ratio of their value
+    adaptive_scene_scale: true
+    adaptive_reference_range: 4.0
+    adaptive_min_ratio: 0.25
+    # loss_function_scale: 5/3 voxel_size (1.0 with use_point_covariances)
+    use_point_covariances: false
+    register: true
+    with_init_guess: true
+    # A point of the intensity map is kept only if intensity features are observed near it in this many scans
+    # in a row from its insertion (1: kept from the start)
+    intensity_min_consecutive_scans: 2
+    use_frame_dropout_detection: true
+
+    # Key framing (when on in the sensor config): a new key frame after this distance (m), rotation (rad)
+    # or time (s)
+    key_framing_dist_thr: 10.0
+    key_framing_rot_thr: 0.261667
+    key_framing_time_thr: 0.5
+
+    # Free-space carving (when on in the sensor config): its radius (m)
+    free_space_carving_radius: 50.0
+
+    # Overlap of consecutive submaps (when the sensor config has a submap_length)
+    submap_overlap: 0.2
+
+    # Writes the undistorted scans in map_path/scans (always on in slam.launch.py, for the pose graph)
+    write_scans: false
+    map_publish_period: 2.0
+
+    # Pose at the IMU rate on /imu_rate_odom (see the README)
+    use_imu_estimator: false
+
+    # Localization only (localization.launch.py): the initial pose in the map, whether it can be trusted
+    # (no coarse-to-fine registration of the first scan), and how far ahead along the topometric graph the
+    # current node can jump in one scan (m)
+    init_pose_x: 0.0
+    init_pose_y: 0.0
+    init_pose_z: 0.0
+    init_pose_rx: 0.0
+    init_pose_ry: 0.0
+    init_pose_rz: 0.0
+    can_trust_init: false
+    submap_node_search_dist: 20.0
+    # num_threads: 4, capped by what the host has
+
+pose_graph:
+  ros__parameters:
+    free_space_carving_radius: 40.0
+    min_dist_for_carving: 4.0
+    max_drift: 0.02
+    voxel_size_factor_for_registration: 2.0
+    max_num_pts_for_registration: 4000
+    loss_function_scale: 0.5
+    odom_typical_pos_error: 0.01
+    odom_typical_rot_error_deg_per_m: 0.01
+    loop_closure_loss_scale_pos: 2.0
+    loop_closure_loss_scale_rot: 1.0
+    loop_closure_std_pos: 0.15
+    loop_closure_std_rot: 0.50
+    dist_inlier_ratio_threshold: 0.85
+    trajectory_publish_min_dist: 0.5
+    num_threads: 4

@@ -1,0 +1,21 @@
+# ENWIDE (https://projects.asl.ethz.ch/datasets/enwide/): handheld Ouster OS0-128 (Rev D, 10 Hz, 1024x128) and
+# its internal IMU (100 Hz), the bags converted by scripts/enwide_to_ros2bags.py.
+# See config/sensors/template.yaml for the fields.
+lidar_topic: /ouster/points
+imu_topic: /ouster/imu
+
+# T_IMU_LiDAR from the sensor's metadata (os_enwide.json): the points are in os_sensor, so this is the inverse of
+# imu_to_sensor_transform, no rotation
+calib_position: [-0.006253, 0.011775, -0.007645]
+calib_rotation: [0.0, 0.0, 0.0]
+
+min_range: 0.5
+max_range: 150.0
+# The Ouster driver gives the points ring by ring, not in time order
+unsorted_pc: true
+
+key_framing: false
+submap_length: -1.0
+free_space_carving: false
+
+gravity: 9.81

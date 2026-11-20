@@ -122,7 +122,8 @@ class GpMapNode: public rclcpp::Node, public GpMapPublisher
             // keeps the wide losses from dragging it away from a guess that was already right.
             can_trust_init_ = readFieldBool(this, "can_trust_init", false);
 
-            max_nb_pts_ = readFieldInt(this, "max_num_pts_for_registration", 4000);
+            // Not given (or <= 0): set once key_framing is read, 8000 with key framing and 2000 without
+            const int max_nb_pts = readFieldInt(this, "max_num_pts_for_registration", -1);
             options.intensity_min_consecutive_scans = readFieldInt(this, "intensity_min_consecutive_scans", 2);
 
             options.free_space_carving = false;
@@ -198,6 +199,8 @@ class GpMapNode: public rclcpp::Node, public GpMapPublisher
             key_framing_dist_thr_ = readFieldDouble(this, "key_framing_dist_thr", 1.0);
             key_framing_rot_thr_ = readFieldDouble(this, "key_framing_rot_thr", 0.1);
             key_framing_time_thr_ = readFieldDouble(this, "key_framing_time_thr", 1.0);
+            max_nb_pts_ = (max_nb_pts > 0) ? max_nb_pts : (key_framing_ ? 8000 : 2000);
+            RCLCPP_INFO(this->get_logger(), "Max number of points for the registration: %zu", max_nb_pts_);
 
 
             std::string map_path = readRequiredFieldString(this, "map_path");
